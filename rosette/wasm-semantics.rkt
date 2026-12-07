@@ -1,6 +1,6 @@
 #lang rosette/safe
 
-(require (only-in racket/base hash-ref error))
+(require (only-in racket/base hash-ref error symbol?))
 
 (provide (struct-out outcome)
          bv32 bv64 outcome-equal?

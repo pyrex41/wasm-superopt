@@ -1,8 +1,9 @@
 #lang rosette
 
 (require (only-in racket/base
-                  read eof-object? printf error command-line
+                  read eof-object? printf error
                   call-with-input-file for/hash in-list)
+         (only-in racket/cmdline command-line)
          "wasm-semantics.rkt")
 
 (define (certify-rule name params lhs rhs)
