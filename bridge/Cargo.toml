@@ -1,0 +1,8 @@
+[package]
+name = "wasm-sexpr-bridge"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wasmparser = "0.219"
+wasm-encoder = "0.219"
