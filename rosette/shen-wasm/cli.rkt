@@ -5,6 +5,8 @@
          racket/port
          racket/string
          json
+         (only-in rosette current-solver)
+         rosette/solver/smt/z3
          "wasm-ir.rkt"
          "verify-smt.rkt"
          "synth-smt.rkt")
@@ -23,6 +25,8 @@
 ;;   --sketch <name>     auto | parity | closed-form | peephole | fib-loop
 ;;   --bound-lo <int>    Optional bounded SMT lower bound
 ;;   --bound-hi <int>    Optional bounded SMT upper bound
+;;   --fuel <int>        Optional symbolic execution fuel limit (default 28)
+;;   --timeout <ms>      Optional Z3 solver timeout in milliseconds
 ;;   --stdin             Read JSON payload from stdin (used by server.ts)
 ;;   --json              Emit machine-readable JSON on stdout
 ;; ============================================================================
@@ -67,6 +71,8 @@
   (define sketch "auto")
   (define bound-lo #f)
   (define bound-hi #f)
+  (define fuel 28)
+  (define timeout-ms #f)
   (define use-stdin? #f)
   (define json-out? #f)
 
@@ -94,6 +100,14 @@
       [(string=? (car xs) "--bound-hi")
        (when (null? (cdr xs)) (error 'cli "missing value after --bound-hi"))
        (set! bound-hi (string->number (cadr xs)))
+       (parse-args (cddr xs))]
+      [(string=? (car xs) "--fuel")
+       (when (null? (cdr xs)) (error 'cli "missing value after --fuel"))
+       (set! fuel (string->number (cadr xs)))
+       (parse-args (cddr xs))]
+      [(string=? (car xs) "--timeout")
+       (when (null? (cdr xs)) (error 'cli "missing value after --timeout"))
+       (set! timeout-ms (string->number (cadr xs)))
        (parse-args (cddr xs))]
       [(string=? (car xs) "--stdin")
        (set! use-stdin? #t)
@@ -123,7 +137,11 @@
          (define helper-env (build-env-from-helpers (hash-ref payload 'helperFunctions '())))
          (define p-lo (hash-ref payload 'boundLo bound-lo))
          (define p-hi (hash-ref payload 'boundHi bound-hi))
+         (define p-fuel (hash-ref payload 'fuel fuel))
+         (define p-timeout (hash-ref payload 'timeoutMs timeout-ms))
          (define p-sketch (hash-ref payload 'sketch sketch))
+         (when (and (number? p-timeout) (> p-timeout 0))
+           (current-solver (z3 #:options (hash ':timeout p-timeout))))
          (define-values (orig-fn orig-env) (parse-wat-or-spec (hash-ref payload 'orig)))
          (define merged-env
            (for/fold ([e helper-env]) ([(k v) (in-hash orig-env)])
@@ -134,7 +152,8 @@
             (hash-set (verify-wasm-equivalence-smt orig-fn opt-fn
                                                    #:env-fns merged-env
                                                    #:bound-lo (if (number? p-lo) p-lo #f)
-                                                   #:bound-hi (if (number? p-hi) p-hi #f))
+                                                   #:bound-hi (if (number? p-hi) p-hi #f)
+                                                   #:fuel (if (number? p-fuel) p-fuel 28))
                       'ok #t)]
            [(or (string=? cmd "synthesize") (string=? cmd "cegis"))
             (synthesize-wasm-smt orig-fn #:env-fns merged-env #:sketch p-sketch)]
@@ -142,6 +161,8 @@
 
         [else
          (unless orig-path (error 'cli "missing --orig <file> (or pass --stdin)"))
+         (when (and (number? timeout-ms) (> timeout-ms 0))
+           (current-solver (z3 #:options (hash ':timeout timeout-ms))))
          (define-values (orig-fn orig-env) (parse-wat-or-spec (file->string orig-path)))
          (cond
            [(string=? cmd "verify")
@@ -150,7 +171,8 @@
             (hash-set (verify-wasm-equivalence-smt orig-fn opt-fn
                                                    #:env-fns orig-env
                                                    #:bound-lo bound-lo
-                                                   #:bound-hi bound-hi)
+                                                   #:bound-hi bound-hi
+                                                   #:fuel (if (number? fuel) fuel 28))
                       'ok #t)]
            [(or (string=? cmd "synthesize") (string=? cmd "cegis"))
             (synthesize-wasm-smt orig-fn #:env-fns orig-env #:sketch sketch)]

@@ -21,6 +21,8 @@ async function main() {
   let sketch = 'auto';
   let model: string | undefined;
   let maxRounds = 3;
+  let fuel: number | undefined;
+  let timeoutMs: number | undefined;
   let useStdin = false;
 
   for (let i = 1; i < args.length; i++) {
@@ -31,6 +33,8 @@ async function main() {
     else if (a === '--sketch') sketch = args[++i];
     else if (a === '--model') model = args[++i];
     else if (a === '--rounds') maxRounds = Number(args[++i]) || 3;
+    else if (a === '--fuel') fuel = Number(args[++i]);
+    else if (a === '--timeout') timeoutMs = Number(args[++i]);
     else if (a === '--stdin') useStdin = true;
   }
 
@@ -40,9 +44,11 @@ async function main() {
       : {
           orig: origPath ? fs.readFileSync(origPath, 'utf8') : undefined,
           ...(optPath ? { opt: fs.readFileSync(optPath, 'utf8') } : {}),
+          ...(fuel !== undefined ? { fuel } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           sketch,
         };
-    const out = await runRosetteCli(cmd, payload);
+    const out = await runRosetteCli(cmd, payload, timeoutMs ?? 20000);
     console.log(JSON.stringify(out, null, 2));
     return;
   }
