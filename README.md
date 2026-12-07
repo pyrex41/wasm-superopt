@@ -1,19 +1,25 @@
-# wasm-superopt
+# wasm-superopt *(Experimental)*
 
-Standalone hybrid WebAssembly superoptimizer combining:
+> **Experimental:** `wasm-superopt` is an experimental research prototype exploring hybrid WebAssembly superoptimization (Rust `.wasm <-> S-expr` bridge + Shen T* rules on `shen-jit` + Rosette/Z3 SMT verification & synthesis + Gemini LLM CEGIS). Interfaces, supported instruction subsets, and proof bounds are actively evolving.
 
-1. **Rust Binary Bridge (`bridge/`)**: Single-IR `.wasm <-> S-expr` extractor and validated patcher (`wasmparser` + `wasm-encoder`).
-2. **Shen T* Stack Invariants & Rule Engine (`shen/`)**: Powered by latest [`tizoc/shen-jit`](https://github.com/tizoc/shen-jit) via `flake.nix` and `scripts/run-shen.sh`. Defines static Wasm stack-effect types (`tc +`), declarative rewrite rules, and exporters for both Z3 build-time certification and `egglog` equality saturation.
-3. **Unified Rosette + Z3 SMT Engine (`rosette/`)**:
+## Architecture
+
+`wasm-superopt` separates **proposal generation** from **formal soundness verification** across four modular layers:
+
+1. **Rust Binary Bridge ([`bridge/`](bridge/))**: Single-IR `.wasm <-> S-expr` extractor and validated binary patcher (`wasmparser` + `wasm-encoder`).
+2. **Shen T* Stack Invariants & Rule Engine ([`shen/`](shen/))**: Powered by latest [`tizoc/shen-jit`](https://github.com/tizoc/shen-jit) via [`flake.nix`](flake.nix) and [`scripts/run-shen.sh`](scripts/run-shen.sh). Defines static Wasm stack-effect types (`tc +`), declarative rewrite rules, and exporters for Z3 build-time certification and `egglog` equality saturation.
+3. **Unified Rosette + Z3 SMT Engine ([`rosette/`](rosette/))**:
    - **Generic 32/64-bit Wasm**:
-     - `rosette/certify-rules.rkt`: Build-time Z3 certifier for `shen/rules.shen` over full 32/64-bit bitvectors.
-     - `rosette/superopt.rkt`: Generic 32-bit peephole synthesizer.
-   - **`pyrex41/shen-wasm` Profile (`rosette/shen-wasm/`)**:
-     - Full Wasm 3.0 + `i31ref` (`[-2^30, 2^30 - 1]`) + `$i31_overflow` + `$shen_err` + `try_table` semantics (`wasm-ir.rkt`, `wasm-semantics.rkt`).
+     - [`rosette/certify-rules.rkt`](rosette/certify-rules.rkt): Build-time Z3 certifier for `shen/rules.shen` over full 32/64-bit bitvectors.
+     - [`rosette/superopt.rkt`](rosette/superopt.rkt): Generic 32-bit peephole synthesizer.
+   - **`pyrex41/shen-wasm` Profile ([`rosette/shen-wasm/`](rosette/shen-wasm/))**:
+     - Full Wasm 3.0 + `i31ref` (`[-2^30, 2^30 - 1]`) + `$i31_overflow` + `$shen_err` + `try_table` semantics.
      - Total & bounded Z3 equivalence verifier (`verify-smt.rkt`) and offline Rosette sketch synthesizer (`synth-smt.rkt`: `auto`, `parity`, `closed-form`, `peephole`, `fib-loop`).
      - Drop-in JSON/WAT CLI (`cli.rkt`) and RackUnit test suite (`tests.rkt`).
-4. **Standalone LLM CEGIS Superoptimizer (`llm/`)**:
-   - Gemini-backed Counterexample-Guided Inductive Synthesis loop supporting both `--profile generic` and `--profile shen-wasm`, gated by Z3 SMT verification (`rosette/shen-wasm/cli.rkt`).
+4. **Standalone LLM CEGIS Superoptimizer ([`llm/`](llm/))**:
+   - Gemini-backed Counterexample-Guided Inductive Synthesis loop supporting both `--profile generic` and `--profile shen-wasm`, gated by Z3 SMT verification.
+
+See [`docs/architecture.md`](docs/architecture.md) and [`docs/benchmarks.md`](docs/benchmarks.md) for details.
 
 ## Quick Start
 
@@ -34,3 +40,17 @@ racket rosette/shen-wasm/tests.rkt
 racket rosette/shen-wasm/cli.rkt synthesize --orig func.wat --sketch auto --json
 (cd llm && npm install && npm run cli -- cegis --profile shen-wasm --stdin < request.json)
 ```
+
+## Experimental V8 WebAssembly Benchmarks
+
+Measured on Node.js v26 (V8 TurboFan), warmed up with adaptive batching and exact output verification:
+
+| Benchmark | Transformation | Z3 SMT Proof | Orig (ms/call) | Superopt (ms/call) | Speedup | Bytes |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| `is_even(2M)` | 2M countdown loop → O(1) bitmask | `UNSAT` (bounded, 241 ms) | `0.629522` | `0.000008` | **74,176.0×** | `72 → 52` |
+| `fib(24)` | Recursive `fib` → 4-reg iterative loop | `TIMEOUT` (bounded >10 s) | `0.121379` | `0.000011` | **10,650.8×** | `61 → 88` |
+| `sum_to(45000)` | 45K-iter loop → O(1) `i64` closed form | `UNSAT` (bounded, 400 ms) | `0.016432` | `0.000007` | **2,240.9×** | `72 → 60` |
+| `popcount(x)` | 32-iter bit loop → single `i32.popcnt` | `UNKNOWN` (fuel-exceeded, 41 ms) | `0.000018` | `0.000009` | **2.1×** | `76 → 38` |
+| `arith_peephole(x)` | Algebraic strength reduction (bridge-patched) | `UNSAT` (total, 20 ms) | `0.000020` | `0.000020` | **1.0×** | `55 → 46` |
+
+See [`docs/benchmarks.md`](docs/benchmarks.md) for analysis of why algorithmic/loop rewrites yield massive speedups while straight-line peepholes primarily reduce binary size on V8.
