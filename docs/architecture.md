@@ -14,28 +14,54 @@
 
 ### Window optimizer (any module)
 
-`windows <in.wasm>` and `optimize <in.wasm> <out.wasm> [--rules <file>]...` work on every function of any valid module, whatever else it uses. The core (`bridge/src/window.rs`) has no dependencies; `bridge/src/module.rs` only asks `wasmparser` where each operator starts.
+`windows <in.wasm>` and `optimize <in.wasm> <out.wasm> [--rules <file>]...` work on every function of any valid module, whatever else it uses. The core (`bridge/src/window.rs`) has no dependencies; `bridge/src/module.rs` only asks `wasmparser` where each operator starts and whether memory 0 is a 32-bit memory.
 
-1. **Scan.** An operator that is not a pure integer op, `local.get/set/tee` on an `i32`/`i64` local, a constant, `drop`, `select` or `nop` is a *barrier* and its bytes are never touched: memory, calls, globals, floats, SIMD, GC, exceptions, and all control flow. So is an op that needs a stack value produced before the window. The runs in between are *windows*.
-2. **Lift.** The stack machine is abstractly interpreted into a hash-consed dataflow DAG. A window means exactly: the values it leaves on the stack, the final value of each local it writes, and whether it traps. Stack shuffling through locals disappears at this point.
-3. **Optimize.** Constant folding, then the rules in the `(rule name params lhs rhs)` format that `shen/rules.shen` exports and `rosette/certify-rules.rkt` certifies ([`rules/generic.sexpr`](../rules/generic.sexpr) is the checked-in export). Commutative operators match in either order.
-4. **Preserve traps.** Z3 certifies rules over plain variables, so a rule that drops a variable (`x & 0 -> 0`) only fires when the bound subexpression cannot trap, a trapping constant fold is left to trap at run time, and a division whose result is unused is still emitted (then dropped) unless its divisor is a safe constant.
-5. **Differential test.** Each rewritten window is run against the original on 128 edge-biased inputs. A mismatch means an uncertified rule (or a bug); the window is left unchanged and a warning is printed.
-6. **Lower and splice.** The DAG is stackified, with shared subexpressions held in the destination local where possible and otherwise in appended scratch locals. A window is replaced only if the new bytes are strictly smaller, and the whole module goes through `wasmparser::validate()` before it is written.
+**What a window is.** A window is a run of code the lifter can turn into a dataflow DAG. Its meaning is exactly: the values it takes from the stack below it, the values it leaves there, the final value of each local it writes, and whether it traps. A window may contain:
+
+- pure integer ops, `local.get/set/tee` on `i32`/`i64` locals, constants, `drop`, `select`, `nop`;
+- **values produced by barriers.** A call result, a `global.get`, a float conversion: anything already on the stack when the window starts is an opaque input (`s0` is the top), typed by how the window uses it. So `call $f; i32.const 8; i32.mul` is optimized even though the call is not.
+- **integer loads** from memory 0. There are no stores inside a window, so two equal loads are one value, and a load whose result is unused is still emitted because it can trap.
+- **short pure `if`s.** If both arms are at most 8 pure ops and cannot trap, the `if` is lifted as `select`s over its results and the locals it writes, and the window continues through it.
+- **branch-free `block`s**, whose `block`/`end` are no-ops.
+- **counted loops** (below).
+
+Everything else is a *barrier* whose bytes are never touched: stores, calls, globals, floats, SIMD, GC, exceptions, and any other control flow.
+
+**Optimize.** Constant folding, then the rules in the `(rule name params lhs rhs)` format that `shen/rules.shen` exports and `rosette/certify-rules.rkt` certifies ([`rules/generic.sexpr`](../rules/generic.sexpr) is the checked-in export). Commutative operators match in either order. A value that only feeds `if`, `br_if` or `select` as a condition is simplified up to zero/non-zero (`x != 0` and `!!x` become `x`).
+
+**Preserve traps.** Z3 certifies rules over plain variables, so a rule that drops a variable (`x & 0 -> 0`) only fires when the bound subexpression cannot trap, a trapping constant fold is left to trap at run time, and a division or load whose result is unused is still emitted (then dropped) unless it provably cannot trap.
+
+**Differential test.** Each rewritten window is run against the original on 128 edge-biased inputs, with memory replaced by an arbitrary fixed function. A mismatch means an uncertified rule (or a bug); the window is left unchanged and a warning is printed.
+
+**Lower and splice.** The DAG is stackified. Values that were on the stack on entry are consumed where they lie whenever the evaluation order allows it (commutative operands are reordered to help) and are moved to scratch locals otherwise. Shared subexpressions are held in the destination local where possible and otherwise in appended scratch locals. A window is replaced only if the new bytes are strictly smaller or it removed a loop; if converting an `if` did not pay, the window is re-scanned with the control flow kept. The whole module goes through `wasmparser::validate()` before it is written.
+
+**Constant branches.** When the condition of an `if` or `br_if` folds to a constant, the branch goes: `if` becomes a `block` holding the live arm (so labels inside still resolve) and the dead arm is deleted; `br_if` becomes `br` or disappears.
+
+**Memory between windows.** Along straight-line code the optimizer carries facts of the form "loading at `addr + offset` yields `v`", where `addr` and `v` are expressions over the current values of locals. A full-width `i32.store`/`i64.store` creates one; a load whose result is kept in a local creates one. A later load of the same slot is replaced by the value (store-to-load forwarding, redundant-load elimination). A store kills every fact except those with the *same* address expression and a disjoint byte range; a store through an address the optimizer cannot name, a call, any control flow, or anything else it does not recognize kills all of them; changing a local kills the facts that mention it. This is off for memory64 modules, and multi-memory accesses are barriers.
+
+**Counted loops.** `loop body; br_if 0 end` and `block loop test; br_if 1; body; br 0 end end` are replaced by closed forms when:
+
+- the body is pure, cannot trap, and reads no memory;
+- one `i32` local steps by exactly +1 or -1 each iteration, and the test compares it (plus a constant) with a loop-invariant bound using `!=`, `<`/`>` in the direction of travel, or `<=`/`>=` against a constant (so the trip count is always finite and has a formula);
+- every other local the body writes is one of: `a += g` / `a -= g` with `g` affine in the counter (`i32`) or loop-invariant (`i32`, `i64`); `a ^= g` with `g` invariant; or a temporary that is an affine function of the counter.
+
+The sums are exact modulo 2^32, including a post-test loop that runs 2^32 times (`bridge/src/window_tests.rs` checks the algebra against 128-bit arithmetic at those edges). Before it is used, each summary is also checked by actually running the loop on small inputs. Anything outside this class (geometric or Fibonacci-style recurrences, steps other than 1, `i64` counters, an `i64` sum of a widened `i32` counter, loops with memory or calls) is left alone. This is deliberately narrower than the SMT synthesis in `rosette/shen-wasm/synth-smt.rkt`: it needs no solver and no bounded proof, so it can run on every loop of every module.
 
 `windows` prints each window as expressions over its inputs, in the same expression syntax the rules use, so a window is a ready-made synthesis target for the Rosette and LLM layers:
 
 ```
 (window (func 3) (bytes 10 20)
-  (inputs (l0 i32))
-  (stack (i32 l0))
+  (inputs (l0 i32) (s0 i32))
+  (stack (i32 (i32-add s0 (i32-load 8 l0))))
   (locals (1 i32 (i32-xor l0 (i32-const -1))))
   (effects ))
 ```
 
 The intended loop is offline rule synthesis: dump windows from a corpus, synthesize a cheaper right-hand side for the common ones, add it to `shen/rules.shen`, certify, and every module benefits at `optimize` time in milliseconds.
 
-**Not done yet:** rewriting across barriers (needs alias analysis for memory and effect summaries for calls), liveness (a dead `local.set` is kept), parametric rules (`x * 2^k` needs one rule per `k`), float/SIMD rules, and cost models other than byte size.
+**Testing.** `cargo test` runs the core against two reference interpreters: random straight-line programs (with values on the stack and loads), and random whole bodies mixing stores, calls, `if`s, blocks, constant branches and loops, each compared with its optimized form on result, memory and traps (`WASM_FUZZ_CASES=20000` for a longer run). `cargo test -- --ignored dump_fuzz_modules` plus `node fuzz/check.mjs` does the same through a real engine, which also validates every rewritten module.
+
+**Not done yet:** rewriting across calls and through general control flow (merges, multi-block loops, `br_table`), stores inside windows, liveness (a dead `local.set` is kept), aliasing beyond "same base, disjoint offsets", parametric rules (`x * 2^k` needs one rule per `k`), float/SIMD rules, cost models other than byte size, and loop recurrences beyond the affine class above.
 
 ## 2. Shen T* Stack Types & Rules (`shen/`)
 

@@ -296,13 +296,15 @@ fn optimize_cmd(in_path: &str, out_path: &str, rule_files: &[String]) {
     let (out, stats) = module::optimize_module(&bytes, &rules).unwrap_or_else(|e| fail(e));
     fs::write(out_path, &out).expect("failed to write output .wasm");
     eprintln!(
-        "{} rules; {} functions ({} changed); {} windows ({} rewritten, {} rejected); code {} -> {} bytes; module {} -> {} bytes (validated OK)",
+        "{} rules; {} functions ({} changed); {} windows ({} rewritten, {} rejected); {} loops collapsed; {} branches folded; code {} -> {} bytes; module {} -> {} bytes (validated OK)",
         rules.len(),
         stats.functions,
         stats.functions_changed,
         stats.windows,
         stats.windows_rewritten,
         stats.windows_rejected,
+        stats.loops_collapsed,
+        stats.branches_folded,
         stats.bytes_before,
         stats.bytes_after,
         bytes.len(),

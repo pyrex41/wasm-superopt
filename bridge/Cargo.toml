@@ -6,3 +6,7 @@ edition = "2021"
 [dependencies]
 wasmparser = "0.219"
 wasm-encoder = "0.219"
+
+# The fuzz-style tests in src/window_tests.rs run thousands of programs.
+[profile.test]
+opt-level = 2

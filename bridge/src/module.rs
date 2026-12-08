@@ -5,7 +5,7 @@
 use crate::window::{self, Rule, Stats, Ty};
 use std::collections::HashMap;
 use wasm_encoder::{CodeSection, Module, RawSection};
-use wasmparser::{CompositeInnerType, Parser, Payload, ValType};
+use wasmparser::{CompositeInnerType, Parser, Payload, TypeRef, ValType};
 
 fn to_ty(t: ValType) -> Option<Ty> {
     match t {
@@ -27,10 +27,20 @@ pub struct FuncBody<'a> {
     pub local_types: Vec<Option<Ty>>,
 }
 
+/// The function bodies of a module, plus what the optimizer may assume.
+pub struct ModuleInfo<'a> {
+    pub funcs: Vec<FuncBody<'a>>,
+    /// Memory 0 is an ordinary 32-bit memory (or there is none), so loads
+    /// and stores can be modelled. Memory64 addresses are i64: left alone.
+    pub model_memory: bool,
+}
+
 /// Enumerate the function bodies of any valid module. Nothing about the
 /// module has to be "supported": unsupported code simply yields no windows.
-pub fn function_bodies(bytes: &[u8]) -> Result<Vec<FuncBody<'_>>, String> {
+pub fn function_bodies(bytes: &[u8]) -> Result<ModuleInfo<'_>, String> {
     wasmparser::validate(bytes).map_err(|e| format!("input is not valid wasm: {}", e))?;
+    // Whether memory 0 (imports come first) is a 64-bit memory.
+    let mut memory0_is_64: Option<bool> = None;
     // Type index -> params (None for struct/array types, which keep their slot).
     let mut types: Vec<Option<Vec<ValType>>> = Vec::new();
     let mut func_types: Vec<u32> = Vec::new();
@@ -45,6 +55,19 @@ pub fn function_bodies(bytes: &[u8]) -> Result<Vec<FuncBody<'_>>, String> {
                             _ => None,
                         });
                     }
+                }
+            }
+            Payload::ImportSection(reader) => {
+                for import in reader {
+                    if let TypeRef::Memory(m) = import.map_err(|e| e.to_string())?.ty {
+                        memory0_is_64.get_or_insert(m.memory64);
+                    }
+                }
+            }
+            Payload::MemorySection(reader) => {
+                for m in reader {
+                    let m = m.map_err(|e| e.to_string())?;
+                    memory0_is_64.get_or_insert(m.memory64);
                 }
             }
             Payload::FunctionSection(reader) => {
@@ -82,7 +105,7 @@ pub fn function_bodies(bytes: &[u8]) -> Result<Vec<FuncBody<'_>>, String> {
             _ => {}
         }
     }
-    Ok(out)
+    Ok(ModuleInfo { funcs: out, model_memory: memory0_is_64 != Some(true) })
 }
 
 /// Re-emit a module with some function bodies replaced; every other section
@@ -122,11 +145,12 @@ pub fn replace_bodies(bytes: &[u8], new_bodies: &HashMap<usize, Vec<u8>>) -> Res
     Ok(out)
 }
 
-/// `windows`: print every pure window that computes something.
+/// `windows`: print every window that computes something.
 pub fn print_windows(bytes: &[u8]) -> Result<(), String> {
+    let info = function_bodies(bytes)?;
     println!("(wasm-windows");
-    for f in function_bodies(bytes)? {
-        window::scan_windows(f.bytes, &f.op_offsets, &f.local_types, |start, end, w| {
+    for f in &info.funcs {
+        window::scan_windows(f.bytes, &f.op_offsets, &f.local_types, info.model_memory, |start, end, w| {
             if window::is_interesting(&w) {
                 println!("{}", window::show_window(f.index, start, end, &w));
             }
@@ -140,7 +164,8 @@ pub fn print_windows(bytes: &[u8]) -> Result<(), String> {
 pub fn optimize_module(bytes: &[u8], rules: &[Rule]) -> Result<(Vec<u8>, Stats), String> {
     let mut stats = Stats::default();
     let mut new_bodies = HashMap::new();
-    for f in function_bodies(bytes)? {
+    let info = function_bodies(bytes)?;
+    for f in &info.funcs {
         let index = f.index;
         let mut warn = |m: String| eprintln!("warning: func {}: {} (window left unchanged)", index, m);
         let new = window::optimize_body(
@@ -148,6 +173,7 @@ pub fn optimize_module(bytes: &[u8], rules: &[Rule]) -> Result<(Vec<u8>, Stats),
             &f.op_offsets,
             &f.local_types,
             rules,
+            info.model_memory,
             &mut stats,
             &mut warn,
         );
