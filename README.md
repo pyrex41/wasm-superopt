@@ -20,7 +20,7 @@
 4. **Standalone LLM CEGIS Superoptimizer ([`llm/`](llm/))**:
    - Gemini-backed Counterexample-Guided Inductive Synthesis loop supporting both `--profile generic` and `--profile shen-wasm`, gated by Z3 SMT verification.
 
-See [`docs/architecture.md`](docs/architecture.md) and [`docs/benchmarks.md`](docs/benchmarks.md) for details.
+See [`docs/architecture.md`](docs/architecture.md), [`docs/pattern-library.md`](docs/pattern-library.md), and [`docs/benchmarks.md`](docs/benchmarks.md) for details.
 
 ## Quick Start
 
