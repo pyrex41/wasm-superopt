@@ -1,3 +1,4 @@
+mod learn;
 mod module;
 mod window;
 
@@ -274,11 +275,40 @@ const USAGE: &str = "Usage:
   wasm-sexpr-bridge extract <in.wasm>
   wasm-sexpr-bridge patch <in.wasm> <func_idx> <body.sexpr> <out.wasm>
   wasm-sexpr-bridge windows <in.wasm>
-  wasm-sexpr-bridge optimize <in.wasm> <out.wasm> [--rules <rules.sexpr>]...";
+  wasm-sexpr-bridge optimize <in.wasm> <out.wasm> [--rules <rules.sexpr>]...
+  wasm-sexpr-bridge targets [--rules <rules.sexpr>]... [--top <n>] <in.wasm>...
+  wasm-sexpr-bridge propose [--rules <rules.sexpr>]... [--top <n>] <in.wasm>...
+  wasm-sexpr-bridge to-shen <rules.sexpr>";
 
 fn fail(msg: String) -> ! {
     eprintln!("error: {}", msg);
     std::process::exit(1);
+}
+
+fn load_rules(rule_files: &[String]) -> Vec<window::Rule> {
+    let mut rules = Vec::new();
+    for path in rule_files {
+        let text = fs::read_to_string(path).unwrap_or_else(|e| fail(format!("{}: {}", path, e)));
+        rules.extend(window::parse_rules(&text).unwrap_or_else(|e| fail(format!("{}: {}", path, e))));
+    }
+    rules
+}
+
+/// Split `--rules <file>` and `--top <n>` from positional arguments.
+fn parse_flags(args: &[String]) -> (Vec<String>, usize, Vec<String>) {
+    let (mut rule_files, mut top, mut rest) = (Vec::new(), 200usize, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--rules" => rule_files.push(it.next().unwrap_or_else(|| fail(USAGE.to_string())).clone()),
+            "--top" => {
+                let n = it.next().and_then(|n| n.parse().ok());
+                top = n.unwrap_or_else(|| fail(USAGE.to_string()));
+            }
+            _ => rest.push(a.clone()),
+        }
+    }
+    (rule_files, top, rest)
 }
 
 fn windows_cmd(in_path: &str) {
@@ -288,11 +318,7 @@ fn windows_cmd(in_path: &str) {
 
 fn optimize_cmd(in_path: &str, out_path: &str, rule_files: &[String]) {
     let bytes = fs::read(in_path).expect("failed to read input .wasm");
-    let mut rules = Vec::new();
-    for path in rule_files {
-        let text = fs::read_to_string(path).expect("failed to read rules file");
-        rules.extend(window::parse_rules(&text).unwrap_or_else(|e| fail(format!("{}: {}", path, e))));
-    }
+    let rules = load_rules(rule_files);
     let (out, stats) = module::optimize_module(&bytes, &rules).unwrap_or_else(|e| fail(e));
     fs::write(out_path, &out).expect("failed to write output .wasm");
     eprintln!(
@@ -312,6 +338,42 @@ fn optimize_cmd(in_path: &str, out_path: &str, rule_files: &[String]) {
     );
 }
 
+/// Mine the corpus for what the current rules leave behind.
+fn mine(rule_files: &[String], top: usize, inputs: &[String]) -> Vec<learn::Target> {
+    if inputs.is_empty() {
+        fail(USAGE.to_string());
+    }
+    let rules = load_rules(rule_files);
+    let mut miner = learn::Miner::default();
+    for path in inputs {
+        let bytes = fs::read(path).unwrap_or_else(|e| fail(format!("{}: {}", path, e)));
+        module::mine_module(&bytes, &rules, &mut miner).unwrap_or_else(|e| fail(format!("{}: {}", path, e)));
+    }
+    miner.targets(top)
+}
+
+fn targets_cmd(args: &[String]) {
+    let (rule_files, top, inputs) = parse_flags(args);
+    for t in mine(&rule_files, top, &inputs) {
+        println!("{}", t.show());
+    }
+}
+
+fn propose_cmd(args: &[String]) {
+    let (rule_files, top, inputs) = parse_flags(args);
+    let targets = mine(&rule_files, top, &inputs);
+    let rules = learn::propose_rules(&targets, 2);
+    eprintln!("{} targets; {} candidate rules (unproven: certify them before use)", targets.len(), rules.len());
+    for r in rules {
+        println!("{}", r);
+    }
+}
+
+fn to_shen_cmd(path: &str) {
+    let rules = load_rules(&[path.to_string()]);
+    print!("{}", learn::rules_to_shen(&rules, path));
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str());
@@ -320,16 +382,15 @@ fn main() {
         (Some("patch"), 6) => patch_wasm(&args[2], args[3].parse().unwrap(), &args[4], &args[5]),
         (Some("windows"), 3) => windows_cmd(&args[2]),
         (Some("optimize"), n) if n >= 4 => {
-            let mut rule_files = Vec::new();
-            let mut rest = args[4..].iter();
-            while let Some(a) = rest.next() {
-                match (a.as_str(), rest.next()) {
-                    ("--rules", Some(path)) => rule_files.push(path.clone()),
-                    _ => fail(USAGE.to_string()),
-                }
+            let (rule_files, _, rest) = parse_flags(&args[4..]);
+            if !rest.is_empty() {
+                fail(USAGE.to_string());
             }
             optimize_cmd(&args[2], &args[3], &rule_files)
         }
+        (Some("targets"), _) => targets_cmd(&args[2..]),
+        (Some("propose"), _) => propose_cmd(&args[2..]),
+        (Some("to-shen"), 3) => to_shen_cmd(&args[2]),
         _ => fail(USAGE.to_string()),
     }
 }

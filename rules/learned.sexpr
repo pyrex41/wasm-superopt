@@ -1,0 +1,6 @@
+;; Rules learned from real code by scripts/learn.sh:
+;;   mined by `wasm-sexpr-bridge targets`,
+;;   synthesized by `wasm-sexpr-bridge propose` and rosette/synth-rules.rkt,
+;;   proven by rosette/certify-rules.rkt (Z3),
+;;   type-checked and exported by Shen (shen/learned.shen, shen/learn.shen).
+;; Only certified rules are ever appended here.

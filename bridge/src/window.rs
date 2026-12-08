@@ -2347,6 +2347,24 @@ pub fn scan_windows(
     }
 }
 
+/// Visit every window of a function body *after* it has been optimized with
+/// `rules`: what is left is what the current rule set cannot improve, which
+/// is exactly what rule synthesis should look at (see `learn.rs`).
+pub fn optimized_windows(
+    body: &[u8],
+    op_offsets: &[usize],
+    local_types: &[Option<Ty>],
+    rules: &[Rule],
+    model_memory: bool,
+    mut visit: impl FnMut(&Window),
+) {
+    scan_windows(body, op_offsets, local_types, model_memory, |start, _, mut w| {
+        if optimize_window(&mut w, rules, start as u64).is_ok() {
+            visit(&w);
+        }
+    });
+}
+
 /// Append `extra` locals to a body's local declarations.
 /// `decls` is the body prefix up to the first operator.
 pub fn extend_local_decls(decls: &[u8], extra: &[Ty]) -> Option<Vec<u8>> {

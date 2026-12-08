@@ -2,6 +2,7 @@
 //! `window.rs`: find every function body in an arbitrary module, hand its
 //! bytes and operator offsets to the core, and re-emit the module.
 
+use crate::learn::Miner;
 use crate::window::{self, Rule, Stats, Ty};
 use std::collections::HashMap;
 use wasm_encoder::{CodeSection, Module, RawSection};
@@ -185,4 +186,16 @@ pub fn optimize_module(bytes: &[u8], rules: &[Rule]) -> Result<(Vec<u8>, Stats),
         return Ok((bytes.to_vec(), stats));
     }
     Ok((replace_bodies(bytes, &new_bodies)?, stats))
+}
+
+/// `targets` / `propose`: record what the current rules leave behind in
+/// this module, for rule synthesis.
+pub fn mine_module(bytes: &[u8], rules: &[Rule], miner: &mut Miner) -> Result<(), String> {
+    let info = function_bodies(bytes)?;
+    for f in &info.funcs {
+        window::optimized_windows(f.bytes, &f.op_offsets, &f.local_types, rules, info.model_memory, |w| {
+            miner.add_window(w)
+        });
+    }
+    Ok(())
 }

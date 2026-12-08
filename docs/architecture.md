@@ -57,11 +57,26 @@ The sums are exact modulo 2^32, including a post-test loop that runs 2^32 times 
   (effects ))
 ```
 
-The intended loop is offline rule synthesis: dump windows from a corpus, synthesize a cheaper right-hand side for the common ones, add it to `shen/rules.shen`, certify, and every module benefits at `optimize` time in milliseconds.
+### Learning rules: bridge + Rosette + Shen
 
-**Testing.** `cargo test` runs the core against two reference interpreters: random straight-line programs (with values on the stack and loads), and random whole bodies mixing stores, calls, `if`s, blocks, constant branches and loops, each compared with its optimized form on result, memory and traps (`WASM_FUZZ_CASES=20000` for a longer run). `cargo test -- --ignored dump_fuzz_modules` plus `node fuzz/check.mjs` does the same through a real engine, which also validates every rewritten module.
+A fixed rule list only knows what someone thought to write down. `scripts/learn.sh app.wasm ...` grows it from the code actually being compiled, with each layer doing the part it is good at:
 
-**Not done yet:** rewriting across calls and through general control flow (merges, multi-block loops, `br_table`), stores inside windows, liveness (a dead `local.set` is kept), aliasing beyond "same base, disjoint offsets", parametric rules (`x * 2^k` needs one rule per `k`), float/SIMD rules, cost models other than byte size, and loop recurrences beyond the affine class above.
+| Step | Layer | What it does | Trusted? |
+| --- | --- | --- | --- |
+| Mine | bridge `targets` | Optimizes the corpus with every rule known so far and lists the expressions that are *still there*, abstracted to patterns over typed variables and ranked by frequency x size. | no |
+| Search | bridge `propose` | Bottom-up enumeration of cheaper expressions (up to 2 operators), pruning terms that behave the same on 48 inputs and re-testing hits on 4,096. Fast, and good at algebra (`(x*7 + y) - x*6 -> x + y`). | no |
+| Synthesize | `rosette/synth-rules.rkt` | For each shape `(op x ??)`, `(op ?? x)` and optionally `(op2 (op1 x ??) ??)`, asks Z3 for constants that make it equal to the target on all inputs (Rosette's exists-forall CEGIS). Finds constants no search would guess. | no |
+| Prove | `rosette/certify-rules.rkt --keep-going` | Proves each candidate over full 32/64-bit bitvectors, traps included. Unsound or undecided candidates are dropped. | **yes** |
+| Own | Shen (`shen/learned.shen`, `shen/learn.shen`) | The proven rules join the hand-written ones as one rule base. Shen type-checks every rule (both sides have the same Wasm type under the rule's parameters) and exports the whole base to the certifier and to egglog. | **yes** (types) |
+| Apply | bridge `optimize --rules rules/generic.sexpr --rules rules/learned.sexpr` | Rewrites with trap preservation and a differential test per window, as above. | checked per window |
+
+The loop repeats, because each round's rules expose new targets: `((a << 1) + a) * 8` becomes `(a * 3) << 3` after one round and `a * 24` after two. It stops when a round proves nothing new.
+
+Only Z3 decides what is true. The search and the sketches can be as speculative as they like: a wrong candidate costs one solver call and is dropped.
+
+**Testing.** `cargo test` runs the optimizer core against two reference interpreters: random straight-line programs (with values on the stack and loads), and random whole bodies mixing stores, calls, `if`s, blocks, constant branches and loops, each compared with its optimized form on result, memory and traps (`WASM_FUZZ_CASES=20000` for a longer run). `cargo test -- --ignored dump_fuzz_modules` plus `node fuzz/check.mjs` does the same through a real engine, which also validates every rewritten module.
+
+**Not done yet:** rewriting across calls and through general control flow (merges, multi-block loops, `br_table`), stores inside windows, liveness (a dead `local.set` is kept), aliasing beyond "same base, disjoint offsets", parametric rules (`x * 2^k` needs one rule per `k`; learning adds the ones your code uses), float/SIMD rules, cost models other than byte size, and loop recurrences beyond the affine class above.
 
 ## 2. Shen T* Stack Types & Rules (`shen/`)
 

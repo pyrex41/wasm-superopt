@@ -11,6 +11,7 @@
 3. **Unified Rosette + Z3 SMT Engine ([`rosette/`](rosette/))**:
    - **Generic 32/64-bit Wasm**:
      - [`rosette/certify-rules.rkt`](rosette/certify-rules.rkt): Build-time Z3 certifier for `shen/rules.shen` over full 32/64-bit bitvectors.
+     - [`rosette/synth-rules.rkt`](rosette/synth-rules.rkt): Solver-backed rule synthesis for expressions mined from real modules (see [`scripts/learn.sh`](scripts/learn.sh)).
      - [`rosette/superopt.rkt`](rosette/superopt.rkt): Generic 32-bit peephole synthesizer.
    - **`pyrex41/shen-wasm` Profile ([`rosette/shen-wasm/`](rosette/shen-wasm/))**:
      - Full Wasm 3.0 + `i31ref` (`[-2^30, 2^30 - 1]`) + `$i31_overflow` + `$shen_err` + `try_table` semantics.
@@ -41,8 +42,13 @@ racket rosette/shen-wasm/cli.rkt synthesize --orig func.wat --sketch auto --json
 (cd llm && npm install && npm run cli -- cegis --profile shen-wasm --stdin < request.json)
 
 # 5. Optimize any .wasm module with the certified rules (output is re-validated)
-./bridge/target/release/wasm-sexpr-bridge optimize app.wasm app.opt.wasm --rules rules/generic.sexpr
-./bridge/target/release/wasm-sexpr-bridge windows app.wasm   # dump lifted windows for synthesis
+./bridge/target/release/wasm-sexpr-bridge optimize app.wasm app.opt.wasm \
+  --rules rules/generic.sexpr --rules rules/learned.sexpr
+
+# 6. Learn new rules from your own code: the bridge mines what the rules leave
+#    behind, the bridge and Rosette synthesize cheaper equivalents, Z3 proves
+#    them, Shen type-checks and owns the rule base. Then run step 5 again.
+./scripts/learn.sh app.wasm
 ```
 
 ## Experimental V8 WebAssembly Benchmarks

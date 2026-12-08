@@ -2,3 +2,4 @@ bridge/target/
 llm/node_modules/
 *.sexpr
 !rules/*.sexpr
+build/
