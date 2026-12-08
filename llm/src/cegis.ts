@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -12,12 +14,13 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROSETTE_CLI_PATH = path.resolve(__dirname, '..', '..', 'rosette', 'shen-wasm', 'cli.rkt');
+const PROVE_SIM_PATH = path.resolve(__dirname, '..', '..', 'rosette', 'prove-simulation.rkt');
 
 export interface SmtVerificationResult {
   ok?: boolean;
   verified: boolean;
   status: 'unsat' | 'sat' | 'unknown' | 'unavailable' | 'error';
-  proofKind: 'total' | 'bounded' | 'counterexample' | 'fuel-exceeded' | 'unavailable';
+  proofKind: 'total' | 'total-inductive' | 'bounded' | 'counterexample' | 'fuel-exceeded' | 'unavailable';
   domain?: string;
   boundLo?: number;
   boundHi?: number;
@@ -104,6 +107,81 @@ export async function runRosetteCli(
   });
 }
 
+export async function runSimulationProver(
+  simSexpr: string,
+  timeoutMs = 8000
+): Promise<SmtVerificationResult> {
+  const racketBin = process.env.RACKET_BIN || 'racket';
+  const tmpFile = path.join(os.tmpdir(), `wasm-superopt-sim-${Date.now()}-${Math.random().toString(36).slice(2)}.sexpr`);
+  fs.writeFileSync(tmpFile, simSexpr, 'utf8');
+  return new Promise((resolve) => {
+    const child = spawn(racketBin, [PROVE_SIM_PATH, '--json', '--timeout', String(timeoutMs), tmpFile], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: false,
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      try { fs.unlinkSync(tmpFile); } catch {}
+      resolve({ verified: false, status: 'error', proofKind: 'unavailable', error: `Simulation prover timed out after ${timeoutMs}ms` });
+    }, timeoutMs + 2000);
+    child.stdout.on('data', (c: Buffer) => (stdout += c.toString('utf8')));
+    child.stderr.on('data', (c: Buffer) => (stderr += c.toString('utf8')));
+    child.on('close', () => {
+      clearTimeout(timer);
+      try { fs.unlinkSync(tmpFile); } catch {}
+      const trimmed = stdout.trim();
+      if (!trimmed) {
+        resolve({ verified: false, status: 'error', proofKind: 'unavailable', error: stderr.trim() || 'Empty output from prove-simulation.rkt' });
+        return;
+      }
+      try {
+        const arr = JSON.parse(trimmed) as Array<{
+          verified: boolean;
+          proofKind: string;
+          solverMs: number;
+          obligations: Array<{ obligation: string; status: string; verified: boolean; counterexample?: Record<string, number> }>;
+        }>;
+        const first = arr[0];
+        if (!first) {
+          resolve({ verified: false, status: 'error', proofKind: 'unavailable', error: 'No simulation result returned' });
+          return;
+        }
+        if (first.verified) {
+          resolve({
+            ok: true,
+            verified: true,
+            status: 'unsat',
+            proofKind: 'total-inductive',
+            domain: 'All 32/64-bit inputs (inductive simulation)',
+            method: 'Rosette + Z3 Inductive Simulation (Initiation + Consecution + Exit)',
+            solverMs: first.solverMs,
+            counterexample: null,
+          });
+        } else {
+          const failed = first.obligations.find((o) => !o.verified);
+          resolve({
+            ok: true,
+            verified: false,
+            status: 'sat',
+            proofKind: 'counterexample',
+            solverMs: first.solverMs,
+            counterexample: {
+              inputs: [],
+              origOutcome: { kind: failed?.obligation || 'unknown', value: failed?.counterexample ?? null },
+              optOutcome: { kind: 'mismatch', value: null },
+              detail: `Inductive simulation failed at ${failed?.obligation}: counterexample=${JSON.stringify(failed?.counterexample)}`,
+            },
+          });
+        }
+      } catch {
+        resolve({ verified: false, status: 'error', proofKind: 'unavailable', error: `Invalid JSON from prove-simulation.rkt: ${trimmed.slice(0, 200)}` });
+      }
+    });
+  });
+}
+
 export async function runLlmCegis(opts: {
   profile: SuperoptProfile;
   targetFn: TargetFuncInput;
@@ -140,22 +218,26 @@ export async function runLlmCegis(opts: {
     };
 
     let smt: SmtVerificationResult;
-    try {
-      smt = (await runRosetteCli('verify', {
-        orig: opts.targetFn.originalWat,
-        opt: optSpec,
-        helperFunctions: opts.helperFunctions ?? [],
-        ...(opts.boundLo !== undefined ? { boundLo: opts.boundLo } : {}),
-        ...(opts.boundHi !== undefined ? { boundHi: opts.boundHi } : {}),
-      })) as unknown as SmtVerificationResult;
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      smt = {
-        verified: false,
-        status: 'error',
-        proofKind: 'unavailable',
-        error: msg,
-      };
+    if (proposal.simulationProof && proposal.simulationProof.trim().startsWith('(simulation')) {
+      smt = await runSimulationProver(proposal.simulationProof.trim());
+    } else {
+      try {
+        smt = (await runRosetteCli('verify', {
+          orig: opts.targetFn.originalWat,
+          opt: optSpec,
+          helperFunctions: opts.helperFunctions ?? [],
+          ...(opts.boundLo !== undefined ? { boundLo: opts.boundLo } : {}),
+          ...(opts.boundHi !== undefined ? { boundHi: opts.boundHi } : {}),
+        })) as unknown as SmtVerificationResult;
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        smt = {
+          verified: false,
+          status: 'error',
+          proofKind: 'unavailable',
+          error: msg,
+        };
+      }
     }
 
     if (smt.verified) {

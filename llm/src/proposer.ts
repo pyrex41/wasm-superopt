@@ -20,6 +20,7 @@ export interface SuperoptProposal {
   extraLocals: ExtraLocalSpec[];
   instructions: string[];
   proofObligations: ProofObligations;
+  simulationProof?: string;
 }
 
 export interface PreviousAttempt {
@@ -60,7 +61,22 @@ ALLOWED FLAT WASM INSTRUCTION SET (one instruction per array item in \`instructi
 - i32 ops: \`i32.add\`, \`i32.sub\`, \`i32.mul\`, \`i32.div_s\`, \`i32.div_u\`, \`i32.rem_s\`, \`i32.rem_u\`, \`i32.and\`, \`i32.or\`, \`i32.xor\`, \`i32.shl\`, \`i32.shr_s\`, \`i32.shr_u\`, \`i32.rotl\`, \`i32.rotr\`, \`i32.eqz\`, \`i32.eq\`, \`i32.ne\`, \`i32.lt_s\`, \`i32.lt_u\`, \`i32.gt_s\`, \`i32.gt_u\`, \`i32.le_s\`, \`i32.le_u\`, \`i32.ge_s\`, \`i32.ge_u\`, \`i32.clz\`, \`i32.ctz\`, \`i32.popcnt\`
 - i64 ops: \`i64.extend_i32_s\`, \`i64.extend_i32_u\`, \`i32.wrap_i64\`, \`i64.add\`, \`i64.sub\`, \`i64.mul\`, \`i64.div_s\`, \`i64.rem_s\`, \`i64.and\`, \`i64.or\`, \`i64.xor\`, \`i64.shl\`, \`i64.shr_s\`, \`i64.shr_u\`, \`i64.eqz\`, \`i64.eq\`, \`i64.ne\`, \`i64.lt_s\`, \`i64.gt_s\`, \`i64.le_s\`, \`i64.ge_s\`
 - Control flow: \`block\`, \`block (result i32)\`, \`loop\`, \`loop (result i32)\`, \`if\`, \`if (result i32)\`, \`else\`, \`end\`, \`br <depth>\`, \`br_if <depth>\`, \`return\`, \`drop\`, \`select\`, \`nop\`, \`unreachable\`
-- Stack discipline: Do NOT include the function's final closing \`end\`. Every \`block\`, \`loop\`, and \`if\` must be closed with a matching \`end\`.`;
+- Stack discipline: Do NOT include the function's final closing \`end\`. Every \`block\`, \`loop\`, and \`if\` must be closed with a matching \`end\`.
+
+INDUCTIVE SIMULATION PROOF (optional \`simulationProof\` field — strongly recommended for loops & recursion):
+When optimizing a loop or recursive function, you MAY also emit a machine-checkable Rosette/Z3 S-expression in \`simulationProof\` so Z3 proves total equivalence in milliseconds without bounded unrolling:
+\`\`\`scheme
+(simulation <name>
+  (inputs ((x i32) ...))
+  (state  ((n i32) (acc i32) ...))
+  (init   ((n x) (acc (i32-const 0)) ...))
+  (cond   <i32-expr>)       ; non-zero means loop/recursion continues
+  (step   ((n ...) (acc ...) ...))
+  (ret-orig <expr>)         ; original return expression when cond == 0
+  (ret-opt  <expr>)         ; rewritten return expression
+  (invariant <i32-expr>))   ; non-zero means invariant holds (checked for initiation, consecution, exit)
+\`\`\`
+Allowed S-expr ops: \`i32-const\`, \`i64-const\`, \`i32-add\`, \`i32-sub\`, \`i32-mul\`, \`i32-and\`, \`i32-or\`, \`i32-xor\`, \`i32-shl\`, \`i32-shr-s\`, \`i32-shr-u\`, \`i32-eqz\`, \`i32-eq\`, \`i32-ne\`, \`i32-lt-s\`, \`i32-le-s\`, \`i32-gt-s\`, \`i32-ge-s\`, \`select\` (note: \`(select val-if-true val-if-false cond)\`).`;
 
 const SHEN_WASM_SYSTEM_INSTRUCTION = `You are a formal-methods WebAssembly superoptimizer targeting pyrex41/shen-wasm.
 Your goal is to optimize a SINGLE compiled WebAssembly function beyond what a general-purpose O2 compiler can do, while guaranteeing 100% bit-for-bit behavioral equivalence with the original function on ALL valid inputs (including negative integers, zero, and 31-bit signed integer overflow boundaries [-1073741824, 1073741823]).
@@ -112,6 +128,10 @@ const RESPONSE_SCHEMA = {
         },
       },
       required: ['domain', 'invariant', 'overflowPreservation', 'steps'],
+    },
+    simulationProof: {
+      type: Type.STRING,
+      description: 'Optional machine-checkable (simulation ...) S-expression for Rosette/Z3 total inductive proof of loops/recursion.',
     },
   },
   required: ['strategy', 'explanation', 'extraLocals', 'instructions', 'proofObligations'],
