@@ -6,29 +6,34 @@
 
 `wasm-superopt` separates **proposal generation** from **formal soundness verification** across four modular layers:
 
-1. **Rust Binary Bridge ([`bridge/`](bridge/))**: `.wasm <-> S-expr` extractor and validated binary patcher (`wasmparser` + `wasm-encoder`), plus a **window optimizer for arbitrary modules** (`windows` / `optimize`). Every function of any valid module is lifted, window by window, into dataflow DAGs: integer arithmetic (including on call results, globals and loaded values), short pure `if`s as `select`s, constant branches, store-to-load forwarding along straight-line code, and counted loops with closed forms. Windows are rewritten with the certified rules, differentially tested, and spliced back; anything not understood is left byte-for-byte alone. See [`docs/architecture.md`](docs/architecture.md#window-optimizer-any-module).
+1. **Rust Binary Bridge & Browser Wasm32 Engine ([`bridge/`](bridge/))**: `.wasm <-> S-expr` extractor, validated binary patcher (`wasmparser` + `wasm-encoder`), and **window optimizer for arbitrary modules** (`windows` / `optimize`) with **134 Z3-certified rules** ([`rules/generic.sexpr`](rules/generic.sexpr)). Compiles both as a native CLI (`wasm-sexpr-bridge`) and as a `wasm32-unknown-unknown` browser package (`--features wasm` + `wasm-bindgen`), powering zero-server in-browser superoptimization on [`pyrex41.github.io/shen-wasm`](https://pyrex41.github.io/shen-wasm/). See [`docs/architecture.md`](docs/architecture.md#window-optimizer-any-module).
 2. **Shen T* Stack Invariants & Rule Engine ([`shen/`](shen/))**: Powered by latest [`tizoc/shen-jit`](https://github.com/tizoc/shen-jit) via [`flake.nix`](flake.nix) and [`scripts/run-shen.sh`](scripts/run-shen.sh). Defines static Wasm stack-effect types (`tc +`), declarative rewrite rules, and exporters for Z3 build-time certification and `egglog` equality saturation.
 3. **Unified Rosette + Z3 SMT Engine ([`rosette/`](rosette/))**:
-   - **Generic 32/64-bit Wasm**:
-     - [`rosette/certify-rules.rkt`](rosette/certify-rules.rkt): Build-time Z3 certifier for `shen/rules.shen` over full 32/64-bit bitvectors.
+   - **Generic 32/64-bit Wasm & 30-Pattern Library**:
+     - [`rosette/certify-rules.rkt`](rosette/certify-rules.rkt): Build-time Z3 certifier for `rules/generic.sexpr` (**134/134 `UNSAT`** over full 32/64-bit bitvectors).
+     - [`rosette/patterns.rkt`](rosette/patterns.rkt): 15 self-tested general algorithmic synthesis schemas backing the 30-pattern library ([`docs/pattern-library.md`](docs/pattern-library.md)).
+     - [`rosette/prove-simulation.rkt`](rosette/prove-simulation.rkt), [`rosette/sim-verify.smt2`](rosette/sim-verify.smt2), [`rosette/certify-z3.smt2`](rosette/certify-z3.smt2): Unbounded inductive simulation proofs (`QF_UFLIA` & `QF_BV`) proving loop/recursive transformations over all inputs.
      - [`rosette/synth-rules.rkt`](rosette/synth-rules.rkt): Solver-backed rule synthesis for expressions mined from real modules (see [`scripts/learn.sh`](scripts/learn.sh)).
-     - [`rosette/superopt.rkt`](rosette/superopt.rkt): Generic 32-bit peephole synthesizer.
    - **`pyrex41/shen-wasm` Profile ([`rosette/shen-wasm/`](rosette/shen-wasm/))**:
      - Full Wasm 3.0 + `i31ref` (`[-2^30, 2^30 - 1]`) + `$i31_overflow` + `$shen_err` + `try_table` semantics.
      - Total & bounded Z3 equivalence verifier (`verify-smt.rkt`) and offline Rosette sketch synthesizer (`synth-smt.rkt`: `auto`, `parity`, `closed-form`, `peephole`, `fib-loop`).
      - Drop-in JSON/WAT CLI (`cli.rkt`) and RackUnit test suite (`tests.rkt`).
 4. **Standalone LLM CEGIS Superoptimizer ([`llm/`](llm/))**:
-   - Gemini-backed Counterexample-Guided Inductive Synthesis loop supporting both `--profile generic` and `--profile shen-wasm`, gated by Z3 SMT verification.
+   - Gemini-backed (`gemini-3.5-flash-lite` default) Counterexample-Guided Inductive Synthesis loop & batch harness (`batch.ts`), gated by Z3 SMT (`smt2Proof`), inductive simulation (`simulationProof`), or Rosette verification.
+5. **First-Class `tizoc/shen-jit` SBC Target ([`targets/sbc/`](targets/sbc/))**:
+   - Symbolic semantics, Rosette synthesizer, and Z3 `QF_UFLIA` simulation proofs for Shen Bytecode (SBC), consolidated from `shen-jit-superopt`.
 
-See [`docs/architecture.md`](docs/architecture.md), [`docs/pattern-library.md`](docs/pattern-library.md), and [`docs/benchmarks.md`](docs/benchmarks.md) for details.
+See [`docs/architecture.md`](docs/architecture.md), [`docs/pattern-library.md`](docs/pattern-library.md), [`docs/benchmarks.md`](docs/benchmarks.md), and the graphic demo video [`docs/shen-wasm-demo.mp4`](docs/shen-wasm-demo.mp4) for details.
 
 ## Quick Start
 
 ```bash
 nix develop
 
-# 1. Build the Rust .wasm <-> S-expr bridge
+# 1. Build the Rust .wasm <-> S-expr bridge (native CLI + browser wasm32 package)
 (cd bridge && cargo build --release)
+(cd bridge && cargo build --lib --release --target wasm32-unknown-unknown --features wasm && \
+  wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/wasm_sexpr_bridge.wasm)
 
 # 2. Run Shen rules/types with latest shen-jit
 ./scripts/run-shen.sh
