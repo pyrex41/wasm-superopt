@@ -3,9 +3,17 @@ name = "wasm-sexpr-bridge"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen"]
+
 [dependencies]
 wasmparser = "0.219"
 wasm-encoder = "0.219"
+wasm-bindgen = { version = "=0.2.130", optional = true }
 
 # The fuzz-style tests in src/window_tests.rs run thousands of programs.
 [profile.test]
