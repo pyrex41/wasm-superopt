@@ -1,0 +1,48 @@
+;; Unbounded total inductive simulation proofs checked by Rosette + Z3.
+;; Zero fuel limits — proved over ALL 2^32 i32 inputs!
+
+(simulation is-even-bitmask
+  (inputs ((x i32)))
+  (state  ((n i32) (r i32)))
+  (init   ((n x) (r (i32-const 1))))
+  (cond   (i32-gt-s n (i32-const 0)))
+  (step   ((n (i32-sub n (i32-const 1)))
+           (r (i32-xor r (i32-const 1)))))
+  (ret-orig r)
+  (ret-opt
+    (select (i32-const 1)
+            (i32-eqz (i32-and x (i32-const 1)))
+            (i32-le-s x (i32-const 0))))
+  ;; Invariant:
+  ;;   if x <= 0: n == x && r == 1
+  ;;   else:      0 <= n <= x && (r == ((x - n) & 1 == 0))
+  (invariant
+    (select
+      (i32-and (i32-eq n x) (i32-eq r (i32-const 1)))
+      (i32-and
+        (i32-and (i32-ge-s n (i32-const 0)) (i32-le-s n x))
+        (i32-eq r (i32-eqz (i32-and (i32-sub x n) (i32-const 1)))))
+      (i32-le-s x (i32-const 0)))))
+
+(simulation linear-acc-closed-form
+  (inputs ((x i32) (init-acc i32)))
+  (state  ((n i32) (acc i32)))
+  (init   ((n x) (acc init-acc)))
+  (cond   (i32-gt-s n (i32-const 0)))
+  (step   ((n   (i32-sub n (i32-const 1)))
+           (acc (i32-add acc (i32-const 1)))))
+  (ret-orig acc)
+  (ret-opt
+    (select init-acc
+            (i32-add init-acc x)
+            (i32-le-s x (i32-const 0))))
+  ;; Invariant:
+  ;;   if x <= 0: n == x && acc == init-acc
+  ;;   else:      0 <= n <= x && acc + n == init-acc + x (mod 2^32)
+  (invariant
+    (select
+      (i32-and (i32-eq n x) (i32-eq acc init-acc))
+      (i32-and
+        (i32-and (i32-ge-s n (i32-const 0)) (i32-le-s n x))
+        (i32-eq (i32-add acc n) (i32-add init-acc x)))
+      (i32-le-s x (i32-const 0)))))
