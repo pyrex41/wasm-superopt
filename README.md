@@ -6,7 +6,7 @@
 
 `wasm-superopt` separates **proposal generation** from **formal soundness verification** across four modular layers:
 
-1. **Rust Binary Bridge ([`bridge/`](bridge/))**: Single-IR `.wasm <-> S-expr` extractor and validated binary patcher (`wasmparser` + `wasm-encoder`).
+1. **Rust Binary Bridge ([`bridge/`](bridge/))**: `.wasm <-> S-expr` extractor and validated binary patcher (`wasmparser` + `wasm-encoder`), plus a **window optimizer for arbitrary modules** (`windows` / `optimize`): every function of any valid module is scanned for pure integer windows between barriers (memory, calls, globals, floats, SIMD, control flow), each window is lifted to a dataflow DAG, rewritten with the certified rules, differentially tested, and spliced back only if smaller. See [`docs/architecture.md`](docs/architecture.md#window-optimizer-any-module).
 2. **Shen T* Stack Invariants & Rule Engine ([`shen/`](shen/))**: Powered by latest [`tizoc/shen-jit`](https://github.com/tizoc/shen-jit) via [`flake.nix`](flake.nix) and [`scripts/run-shen.sh`](scripts/run-shen.sh). Defines static Wasm stack-effect types (`tc +`), declarative rewrite rules, and exporters for Z3 build-time certification and `egglog` equality saturation.
 3. **Unified Rosette + Z3 SMT Engine ([`rosette/`](rosette/))**:
    - **Generic 32/64-bit Wasm**:
@@ -33,12 +33,16 @@ nix develop
 ./scripts/run-shen.sh
 
 # 3. Certify generic rules in Z3 or run the full shen-wasm Rosette test suite
-racket rosette/certify-rules.rkt rules.sexpr
+racket rosette/certify-rules.rkt rules/generic.sexpr
 racket rosette/shen-wasm/tests.rkt
 
 # 4. Run offline Rosette synthesis or LLM CEGIS
 racket rosette/shen-wasm/cli.rkt synthesize --orig func.wat --sketch auto --json
 (cd llm && npm install && npm run cli -- cegis --profile shen-wasm --stdin < request.json)
+
+# 5. Optimize any .wasm module with the certified rules (output is re-validated)
+./bridge/target/release/wasm-sexpr-bridge optimize app.wasm app.opt.wasm --rules rules/generic.sexpr
+./bridge/target/release/wasm-sexpr-bridge windows app.wasm   # dump lifted windows for synthesis
 ```
 
 ## Experimental V8 WebAssembly Benchmarks

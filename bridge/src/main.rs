@@ -1,3 +1,6 @@
+mod module;
+mod window;
+
 use std::env;
 use std::fs;
 use wasm_encoder::{
@@ -267,14 +270,64 @@ fn patch_wasm(in_path: &str, target_idx: usize, body_file: &str, out_path: &str)
     eprintln!("Patched function {} -> {} (validated OK)", target_idx, out_path);
 }
 
+const USAGE: &str = "Usage:
+  wasm-sexpr-bridge extract <in.wasm>
+  wasm-sexpr-bridge patch <in.wasm> <func_idx> <body.sexpr> <out.wasm>
+  wasm-sexpr-bridge windows <in.wasm>
+  wasm-sexpr-bridge optimize <in.wasm> <out.wasm> [--rules <rules.sexpr>]...";
+
+fn fail(msg: String) -> ! {
+    eprintln!("error: {}", msg);
+    std::process::exit(1);
+}
+
+fn windows_cmd(in_path: &str) {
+    let bytes = fs::read(in_path).expect("failed to read input .wasm");
+    module::print_windows(&bytes).unwrap_or_else(|e| fail(e));
+}
+
+fn optimize_cmd(in_path: &str, out_path: &str, rule_files: &[String]) {
+    let bytes = fs::read(in_path).expect("failed to read input .wasm");
+    let mut rules = Vec::new();
+    for path in rule_files {
+        let text = fs::read_to_string(path).expect("failed to read rules file");
+        rules.extend(window::parse_rules(&text).unwrap_or_else(|e| fail(format!("{}: {}", path, e))));
+    }
+    let (out, stats) = module::optimize_module(&bytes, &rules).unwrap_or_else(|e| fail(e));
+    fs::write(out_path, &out).expect("failed to write output .wasm");
+    eprintln!(
+        "{} rules; {} functions ({} changed); {} windows ({} rewritten, {} rejected); code {} -> {} bytes; module {} -> {} bytes (validated OK)",
+        rules.len(),
+        stats.functions,
+        stats.functions_changed,
+        stats.windows,
+        stats.windows_rewritten,
+        stats.windows_rejected,
+        stats.bytes_before,
+        stats.bytes_after,
+        bytes.len(),
+        out.len()
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
-    match args.get(1).map(|s| s.as_str()) {
-        Some("extract") => extract_wasm(&args[2]),
-        Some("patch") => patch_wasm(&args[2], args[3].parse().unwrap(), &args[4], &args[5]),
-        _ => {
-            eprintln!("Usage:\n  wasm-sexpr-bridge extract <in.wasm>\n  wasm-sexpr-bridge patch <in.wasm> <func_idx> <body.sexpr> <out.wasm>");
-            std::process::exit(1);
+    let cmd = args.get(1).map(|s| s.as_str());
+    match (cmd, args.len()) {
+        (Some("extract"), 3) => extract_wasm(&args[2]),
+        (Some("patch"), 6) => patch_wasm(&args[2], args[3].parse().unwrap(), &args[4], &args[5]),
+        (Some("windows"), 3) => windows_cmd(&args[2]),
+        (Some("optimize"), n) if n >= 4 => {
+            let mut rule_files = Vec::new();
+            let mut rest = args[4..].iter();
+            while let Some(a) = rest.next() {
+                match (a.as_str(), rest.next()) {
+                    ("--rules", Some(path)) => rule_files.push(path.clone()),
+                    _ => fail(USAGE.to_string()),
+                }
+            }
+            optimize_cmd(&args[2], &args[3], &rule_files)
         }
+        _ => fail(USAGE.to_string()),
     }
 }
