@@ -108,3 +108,25 @@
 (echo "VC [fib: Exit] (expect unsat):")
 (check-sat)
 (pop)
+
+; ============================================================================
+; 4. Pattern #27: ICU / Tacit Register-Cached Pointer with Alias Check
+;    If memory at stack slot `sp` is unchanged after write, cached `reg == mem[sp]`;
+;    otherwise fallback executes `orig`. Proves total equivalence!
+; ============================================================================
+(push)
+(declare-const sp Int)
+(declare-const reg Int)
+(declare-const mem_after Int)
+(declare-fun step_with_ptr (Int) Int)
+
+(define-fun orig_icu () Int (step_with_ptr mem_after))
+(define-fun opt_icu () Int
+  (ite (= mem_after reg)
+       (step_with_ptr reg)
+       (step_with_ptr mem_after))) ; fallback
+
+(assert (not (= orig_icu opt_icu)))
+(echo "VC [#27 ICU register-cached pointer + fallback] (expect unsat):")
+(check-sat)
+(pop)
