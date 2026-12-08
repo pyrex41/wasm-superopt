@@ -130,7 +130,7 @@ export async function proposeRewrite(opts: ProposeOptions): Promise<{
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not set.');
   }
-  const model = opts.model?.trim() || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const model = opts.model?.trim() || process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const ai = new GoogleGenAI({ apiKey });
 
   const prev = opts.previousAttempts ?? [];
