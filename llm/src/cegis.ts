@@ -20,7 +20,7 @@ export interface SmtVerificationResult {
   ok?: boolean;
   verified: boolean;
   status: 'unsat' | 'sat' | 'unknown' | 'unavailable' | 'error';
-  proofKind: 'total' | 'total-inductive' | 'bounded' | 'counterexample' | 'fuel-exceeded' | 'unavailable';
+  proofKind: 'total' | 'total-inductive' | 'smt2-unsat' | 'bounded' | 'counterexample' | 'fuel-exceeded' | 'unavailable';
   domain?: string;
   boundLo?: number;
   boundHi?: number;
@@ -103,6 +103,72 @@ export async function runRosetteCli(
     });
 
     child.stdin.write(JSON.stringify(payload));
+    child.stdin.end();
+  });
+}
+
+export async function runZ3Smt2Prover(
+  smt2Script: string,
+  timeoutMs = 5000
+): Promise<SmtVerificationResult> {
+  const z3Bin = process.env.Z3_BIN || 'z3';
+  const t0 = performance.now();
+  return new Promise((resolve) => {
+    const child = spawn(z3Bin, [`-T:${Math.max(1, Math.ceil(timeoutMs / 1000))}`, '-in'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c: Buffer) => (stdout += c.toString('utf8')));
+    child.stderr.on('data', (c: Buffer) => (stderr += c.toString('utf8')));
+    child.on('error', (err) => {
+      resolve({ verified: false, status: 'error', proofKind: 'unavailable', error: err.message });
+    });
+    child.on('close', () => {
+      const solverMs = performance.now() - t0;
+      const lines = stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l === 'unsat' || l === 'sat' || l === 'unknown');
+      if (lines.length === 0) {
+        resolve({
+          verified: false,
+          status: 'error',
+          proofKind: 'unavailable',
+          solverMs,
+          error: stderr.trim() || stdout.trim() || 'Z3 returned no check-sat results',
+        });
+        return;
+      }
+      if (lines.every((l) => l === 'unsat')) {
+        resolve({
+          ok: true,
+          verified: true,
+          status: 'unsat',
+          proofKind: 'smt2-unsat',
+          domain: 'Standalone Z3 SMT-LIB2 VCs',
+          method: `Z3 SMT-LIB2 (${lines.length} VCs all UNSAT)`,
+          solverMs,
+          counterexample: null,
+        });
+      } else {
+        resolve({
+          ok: true,
+          verified: false,
+          status: lines.includes('sat') ? 'sat' : 'unknown',
+          proofKind: 'counterexample',
+          solverMs,
+          counterexample: {
+            inputs: [],
+            origOutcome: { kind: 'smt2', value: lines },
+            optOutcome: { kind: 'mismatch', value: null },
+            detail: `Z3 SMT-LIB2 check-sat results: ${lines.join(', ')}`,
+          },
+        });
+      }
+    });
+    child.stdin.write(smt2Script);
     child.stdin.end();
   });
 }
@@ -218,7 +284,9 @@ export async function runLlmCegis(opts: {
     };
 
     let smt: SmtVerificationResult;
-    if (proposal.simulationProof && proposal.simulationProof.trim().startsWith('(simulation')) {
+    if (proposal.smt2Proof && proposal.smt2Proof.includes('(check-sat)')) {
+      smt = await runZ3Smt2Prover(proposal.smt2Proof.trim());
+    } else if (proposal.simulationProof && proposal.simulationProof.trim().startsWith('(simulation')) {
       smt = await runSimulationProver(proposal.simulationProof.trim());
     } else {
       try {

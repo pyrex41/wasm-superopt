@@ -73,18 +73,19 @@ async function main() {
   }
 
   if (cmd === 'cegis') {
-    const payload = useStdin
-      ? (JSON.parse(await readStdin()) as {
-          profile?: SuperoptProfile;
-          programName?: string;
-          sourceCode?: string;
-          targetFn: TargetFuncInput;
-          helperFunctions?: Array<string | Record<string, unknown>>;
-          model?: string;
-          maxRounds?: number;
-          boundLo?: number;
-          boundHi?: number;
-        })
+    type CegisPayload = {
+      profile?: SuperoptProfile;
+      programName?: string;
+      sourceCode?: string;
+      targetFn: TargetFuncInput;
+      helperFunctions?: Array<string | Record<string, unknown>>;
+      model?: string;
+      maxRounds?: number;
+      boundLo?: number;
+      boundHi?: number;
+    };
+    const payload: CegisPayload = useStdin
+      ? (JSON.parse(await readStdin()) as CegisPayload)
       : (() => {
           if (!origPath) throw new Error('Missing --orig <file> or --stdin');
           const wat = fs.readFileSync(origPath, 'utf8');

@@ -21,6 +21,7 @@ export interface SuperoptProposal {
   instructions: string[];
   proofObligations: ProofObligations;
   simulationProof?: string;
+  smt2Proof?: string;
 }
 
 export interface PreviousAttempt {
@@ -132,6 +133,10 @@ const RESPONSE_SCHEMA = {
     simulationProof: {
       type: Type.STRING,
       description: 'Optional machine-checkable (simulation ...) S-expression for Rosette/Z3 total inductive proof of loops/recursion.',
+    },
+    smt2Proof: {
+      type: Type.STRING,
+      description: 'Optional standalone Z3 SMT-LIB2 script (QF_UFLIA or QF_BV) whose (check-sat) VCs must all return unsat.',
     },
   },
   required: ['strategy', 'explanation', 'extraLocals', 'instructions', 'proofObligations'],
