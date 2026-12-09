@@ -1,3 +1,4 @@
+pub mod aegraph;
 pub mod learn;
 pub mod module;
 pub mod wasmgc;
