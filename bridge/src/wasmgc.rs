@@ -113,10 +113,16 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
             continue;
         }
 
-        // Pattern 4: ref.cast $T; ref.cast $T -> ref.cast $T
-        if let Operator::RefCastNonNull { hty } = op {
+        // Pattern 4: redundant ref.cast $T when TOS is already known to be (ref $T)
+        // (e.g. from local.get of a local previously cast or constructed as $T)
+        if let Operator::RefCastNonNull { hty } | Operator::RefCastNullable { hty } = op {
             if let wasmparser::HeapType::Concrete(idx) = hty {
                 if let Some(tidx) = idx.as_module_index() {
+                    if tos_type == Some(tidx) {
+                        patches.push((s, e, Vec::new()));
+                        i += 1;
+                        continue;
+                    }
                     if i + 1 < ops.len() {
                         if let Operator::RefCastNonNull { hty: hty2 } | Operator::RefCastNullable { hty: hty2 } = ops[i + 1].2 {
                             if matches!(hty2, wasmparser::HeapType::Concrete(idx2) if idx2.as_module_index() == Some(tidx)) {
