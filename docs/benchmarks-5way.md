@@ -33,14 +33,16 @@ Exact comparison of all 5 targets on the `tests/bench/programs.kl` benchmark sui
 
 ---
 
-## 2. Official Shen 43.7 Test Suite (`load` + Execution, lower is faster)
+## 2. Official Shen 43.7 Test Suite — Exact 5-Way Comparison (lower is faster)
 
-| Official Shen 43.7 Test | ARM64 SLJIT | `shen-wasm` (`O2`) | `+ eval-kl` JIT | Speedup |
-| :--- | ---: | ---: | ---: | ---: |
-| `n queens.shen` | **1.68 ms** | 88 ms | **23 ms** | **3.8×** |
-| `prime.shen` | **0.24 ms** | 3 ms | **2 ms** | 1.5× |
-| `bubble version 2.shen` | **0.33 ms** | 4 ms | **2 ms** | 2.0× |
-| `einsteins-riddle.shen` | **6.21 ms** | 429 ms | **80 ms** | **5.4×** |
-| `powerset.shen` | **0.27 ms** | 3 ms | **2 ms** | 1.5× |
-| `20,000-deep non-tail append` | — | 70 ms | **9 ms** | **7.8×** |
-| **Status** | **5/5 PASS** | **20/20 PASS** | **20/20 PASS** | — |
+| Official Shen 43.7 Test | `shen-wasm` (`O2` + `eval-kl` JIT)* | `shen-wasm` → `wasm-superopt`* | `shen-jit` (ARM64 SLJIT)* | `shen-jit` AOT (`wasm32-wasi`)** | `shen-jit` AOT (`wasm32-wasi`) → `wasm-superopt`** |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `n queens.shen` (`=> 10`) | 23.0 ms | 23.0 ms | 1.68 ms | 0.190 ms | **0.180 ms** |
+| `prime.shen` (`=> true`) | 2.0 ms | 2.0 ms | 0.24 ms | 0.0067 ms | **0.0026 ms** |
+| `bubble version 2.shen` | 2.0 ms | 2.0 ms | 0.33 ms | 0.020 ms | **0.014 ms** |
+| `einsteins-riddle.shen` (`=> german`) | 80.0 ms | 80.0 ms | 6.21 ms | **2.48 ms** | 2.49 ms |
+| `powerset.shen` (`=> 16`) | 2.0 ms | 2.0 ms | 0.27 ms | 0.0035 ms | **0.0024 ms** |
+| **Status** | **5/5 PASS** | **5/5 PASS** (`0` rejected) | **5/5 PASS** | **5/5 PASS** | **5/5 PASS** (`645/918` fns, `8,338` windows, `-19.6 KB`, `0` rejected) |
+
+*\*Includes `(load ...)` parse + compile + execution time.*  
+*\*\*Statically AOT-compiled (`aot-emit --sealed --deep-calls` → `zig cc -target wasm32-wasi -O2 -mtail-call` → Wasmtime 51.0.0); measures pure execution time without `(load ...)`.*
