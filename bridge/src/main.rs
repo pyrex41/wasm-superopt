@@ -1,5 +1,6 @@
 mod learn;
 mod module;
+mod wasmgc;
 mod window;
 
 use std::env;

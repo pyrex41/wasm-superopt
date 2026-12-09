@@ -169,7 +169,7 @@ pub fn optimize_module(bytes: &[u8], rules: &[Rule]) -> Result<(Vec<u8>, Stats),
     for f in &info.funcs {
         let index = f.index;
         let mut warn = |m: String| eprintln!("warning: func {}: {} (window left unchanged)", index, m);
-        let new = window::optimize_body(
+        let win_new = window::optimize_body(
             f.bytes,
             &f.op_offsets,
             &f.local_types,
@@ -178,7 +178,19 @@ pub fn optimize_module(bytes: &[u8], rules: &[Rule]) -> Result<(Vec<u8>, Stats),
             &mut stats,
             &mut warn,
         );
-        if let Some(new) = new {
+        let candidate = win_new.as_deref().unwrap_or(f.bytes);
+        if let Ok((gc_new, gc_stats)) = crate::wasmgc::optimize_wasmgc_body(candidate) {
+            if gc_stats.rewrites > 0 {
+                if win_new.is_none() {
+                    stats.functions_changed += 1;
+                }
+                stats.windows_rewritten += gc_stats.rewrites;
+                stats.bytes_after = stats.bytes_after.saturating_sub(gc_stats.bytes_saved);
+                new_bodies.insert(index, gc_new);
+                continue;
+            }
+        }
+        if let Some(new) = win_new {
             new_bodies.insert(index, new);
         }
     }

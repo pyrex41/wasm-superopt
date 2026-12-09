@@ -2320,6 +2320,29 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Approximate cycle latency for latency-aware rewrite acceptance.
+/// Allows equal-size strength reductions (e.g. `mul 2 -> shl 1`, `div_u 2 -> shr_u 1`)
+/// that a pure byte-length check would otherwise discard.
+fn op_latency(op: &Op) -> u32 {
+    match op {
+        Op::Nop
+        | Op::Drop
+        | Op::Const(_, _)
+        | Op::LocalGet(_)
+        | Op::LocalSet(_)
+        | Op::LocalTee(_)
+        | Op::StackIn(_) => 0,
+        Op::Load(_, _, _) => 4,
+        Op::Select => 1,
+        Op::Num(code) => match code {
+            0x6D..=0x70 | 0x7F..=0x82 => 12, // i32/i64 div/rem
+            0x6C | 0x7E => 3,                // i32/i64 mul
+            0x67..=0x69 | 0x79..=0x7B => 2,  // i32/i64 clz/ctz/popcnt
+            _ => 1,
+        },
+    }
+}
+
 /// Visit every window of a function body (for the `windows` command).
 ///
 /// `op_offsets` are the byte offsets (relative to `body`) of each operator,
@@ -2472,11 +2495,25 @@ impl<'a, 'b> Driver<'a, 'b> {
         }
         self.pool.release_all();
         let saved = self.pool.clone();
-        let bytes = lower(&lowered, &mut self.pool).map(|ops| encode_ops(&ops));
+        let lowered_ops = lower(&lowered, &mut self.pool);
+        let bytes = lowered_ops.as_ref().map(|ops| encode_ops(ops));
+        let orig_cost: u32 = (i..j)
+            .filter_map(|k| decode_op(&self.cx.body[self.cx.offs[k]..], self.cx.mem))
+            .map(|op| op_latency(&op))
+            .sum();
+        let new_cost: u32 = lowered_ops
+            .as_ref()
+            .map(|ops| ops.iter().map(op_latency).sum())
+            .unwrap_or(u32::MAX);
         // Each new scratch local costs at most two bytes of declaration.
         let grown = 2 * (self.pool.types.len() - saved.types.len());
         let accept = match &bytes {
-            Some(b) => fold.is_some() || w.loops > 0 || b.len() + grown < end - start,
+            Some(b) => {
+                fold.is_some()
+                    || w.loops > 0
+                    || b.len() + grown < end - start
+                    || (new_cost < orig_cost && b.len() + grown <= (end - start) + 2)
+            }
             None => false,
         };
         if !accept {

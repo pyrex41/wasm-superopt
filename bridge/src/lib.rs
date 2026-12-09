@@ -1,5 +1,6 @@
 pub mod learn;
 pub mod module;
+pub mod wasmgc;
 pub mod window;
 
 pub const DEFAULT_RULES_SEXPR: &str = include_str!("../../rules/generic.sexpr");
