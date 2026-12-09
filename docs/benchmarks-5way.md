@@ -10,16 +10,16 @@ Exact comparison of all 5 targets on the `tests/bench/programs.kl` benchmark sui
 
 ## 1. Core Benchmark Suite (`tests/bench/programs.kl`)
 
-| Benchmark | `shen-wasm` (WasmGC `O2`) | `shen-wasm` → `wasm-superopt` | `shen-jit` (ARM64 SLJIT) | `shen-jit` AOT (`wasm32-wasi`) | `shen-jit` AOT (`wasm32-wasi`) → `wasm-superopt` |
+| Benchmark | `shen-wasm` (`O2`) | `+ wasm-superopt` | `shen-jit` (SLJIT) | AOT `wasm32-wasi` | AOT + `superopt` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `fib 30` | 3.63 ms | **0.005 ms** *(DP loop)* | 5.0 ms | 17.0 ms (`6.35 ns/call`) | 17.0 ms (`6.34 ns/call`) |
+| `fib 30` | 3.63 ms | **0.005 ms** *(DP)* | 5.0 ms | 17.0 ms (`6.35 ns`) | 17.0 ms (`6.34 ns`) |
 | `tak 24 16 8` | **2.64 ms** | 2.64 ms | 5.0 ms | 14.2 ms | 14.3 ms |
-| `even?/odd? 10^7` | 7.72 ms | **0.001 ms** *(O(1) bitmask)* | 7.0 ms | 22.2 ms (`2.22 ns/call`) | 22.1 ms (`2.21 ns/call`) |
-| `closure calls 10^7` | 35.60 ms | 35.60 ms | **24.0 ms** | 67.8 ms (`6.78 ns/call`) | 67.9 ms (`6.79 ns/call`) |
-| `nrev 30 × 10^5` | 138.23 ms | 138.23 ms | **95.0 ms** | 313.0 ms (`6.31 ns/call`) | 311.0 ms (`6.27 ns/call`) |
-| `trap-error` (no raise, `10^6`) | 0.84 ms | **0.01 ms** *(O(1) closed form)* | 2.0 ms | 2.29 ms (`2.29 ns/call`) | 2.29 ms (`2.29 ns/call`) |
-| `trap-error` (raise, `10^6`) | 141.48 ms | 141.48 ms | **2.0 ms** | 7.28 ms (`7.28 ns/call`) | 7.28 ms (`7.28 ns/call`) |
-| `non-tail deep 10^6` | 17.4 ms* | 17.4 ms* | **3.0 ms** (`2.57 ns/call`) | 26.5 ms (`26.45 ns/call`) | 26.0 ms (`26.00 ns/call`) |
+| `even?/odd? 10^7` | 7.72 ms | **0.001 ms** *(O(1))* | 7.0 ms | 22.2 ms (`2.22 ns`) | 22.1 ms (`2.21 ns`) |
+| `closure calls 10^7` | 35.60 ms | 35.60 ms | **24.0 ms** | 67.8 ms (`6.78 ns`) | 67.9 ms (`6.79 ns`) |
+| `nrev 30 × 10^5` | 138.23 ms | 138.23 ms | **95.0 ms** | 313.0 ms (`6.31 ns`) | 311.0 ms (`6.27 ns`) |
+| `trap-error` (no raise, `10^6`) | 0.84 ms | **0.01 ms** *(O(1))* | 2.0 ms | 2.29 ms (`2.29 ns`) | 2.29 ms (`2.29 ns`) |
+| `trap-error` (raise, `10^6`) | 141.48 ms | 141.48 ms | **2.0 ms** | 7.28 ms (`7.28 ns`) | 7.28 ms (`7.28 ns`) |
+| `non-tail deep 10^6` | 17.4 ms* | 17.4 ms* | **3.0 ms** (`2.57 ns`) | 26.5 ms (`26.45 ns`) | 26.0 ms (`26.00 ns`) |
 
 *\*`shen-wasm` measured `10^5` deep in `1.74 ms` (`17.4 ns/call`).*
 
@@ -35,7 +35,7 @@ Exact comparison of all 5 targets on the `tests/bench/programs.kl` benchmark sui
 
 ## 2. Official Shen 43.7 Test Suite (`load` + Execution, lower is faster)
 
-| Official Shen 43.7 Test | `shen-jit` (ARM64 SLJIT) | `shen-wasm` (`O2` before) | `shen-wasm` (`O2` + `eval-kl` JIT) | Speedup vs before |
+| Official Shen 43.7 Test | ARM64 SLJIT | `shen-wasm` (`O2`) | `+ eval-kl` JIT | Speedup |
 | :--- | ---: | ---: | ---: | ---: |
 | `n queens.shen` | **1.68 ms** | 88 ms | **23 ms** | **3.8×** |
 | `prime.shen` | **0.24 ms** | 3 ms | **2 ms** | 1.5× |
