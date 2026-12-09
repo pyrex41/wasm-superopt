@@ -33,13 +33,13 @@ Exact comparison of all 5 targets on the `tests/bench/programs.kl` benchmark sui
 
 ---
 
-## 2. Official Shen 43.7 Test Suite — Exact Apples-to-Apples Comparison (lower is faster)
+## 2. Official Shen 43.7 Test Suite — Exact 5-Way Comparison (lower is faster)
 
-| Official Shen 43.7 Test | `shen-wasm` (`O2` AOT) | `shen-wasm` (dynamic `load` + `eval-kl` JIT) | `shen-jit` (ARM64 SLJIT, `load` + run) | `shen-jit` AOT (`wasm32-wasi`) | `shen-jit` AOT (`wasm32-wasi`) → `wasm-superopt` |
+| Official Shen 43.7 Test | `shen-wasm` (`O2` AOT / dynamic `load`) | `shen-wasm` → `wasm-superopt` | `shen-jit` (ARM64 SLJIT, `load` + run) | `shen-jit` AOT (`wasm32-wasi`) | `shen-jit` AOT (`wasm32-wasi`) → `wasm-superopt` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `n queens.shen` (`=> 10`) | 0.361 ms | 23.0 ms | 1.68 ms | 0.190 ms | **0.180 ms** |
-| `prime.shen` (`=> true`) | 0.012 ms | 2.0 ms | 0.24 ms | 0.0067 ms | **0.0026 ms** |
-| `bubble version 2.shen` | **0.0030 ms** | 2.0 ms | 0.33 ms | 0.020 ms | 0.014 ms |
-| `einsteins-riddle.shen` (`=> german`) | 11.84 ms | 80.0 ms (`38 ms` run) | 6.21 ms | **2.48 ms** | 2.49 ms |
-| `powerset.shen` (`=> 16`) | **0.0010 ms** | 2.0 ms | 0.27 ms | 0.0035 ms | 0.0024 ms |
-| **Status** | **5/5 PASS** | **5/5 PASS** | **5/5 PASS** | **5/5 PASS** | **5/5 PASS** (`645/918` fns, `8,338` windows, `-19.6 KB`, `0` rejected) |
+| `n queens.shen` (`=> 10`) | 0.361 ms / 20 ms | 0.361 ms / 20 ms | 1.68 ms | 0.190 ms | **0.180 ms** |
+| `prime.shen` (`=> true`) | 0.012 ms / 2 ms | 0.012 ms / 2 ms | 0.24 ms | 0.0067 ms | **0.0026 ms** |
+| `bubble version 2.shen` | **0.0030 ms** / 2 ms | **0.0030 ms** / 2 ms | 0.33 ms | 0.020 ms | 0.014 ms |
+| `einsteins-riddle.shen` (`=> german`) | 6.49 ms / 84 ms | 6.49 ms / 84 ms | 6.21 ms | **2.48 ms** | 2.49 ms |
+| `powerset.shen` (`=> 16`) | **0.0010 ms** / 2 ms | **0.0010 ms** / 2 ms | 0.27 ms | 0.0035 ms | 0.0024 ms |
+| **Status** | **5/5 PASS** | **5/5 PASS** (`0` rejected) | **5/5 PASS** | **5/5 PASS** | **5/5 PASS** (`645/918` fns, `8,338` windows, `-19.6 KB`, `0` rejected) |
