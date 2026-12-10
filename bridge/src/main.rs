@@ -1,3 +1,4 @@
+mod aegraph;
 mod learn;
 mod module;
 mod wasmgc;

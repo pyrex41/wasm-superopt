@@ -27,6 +27,8 @@ pub struct FuncBody<'a> {
     pub op_offsets: Vec<usize>,
     /// Params then declared locals; `None` for anything but i32/i64.
     pub local_types: Vec<Option<Ty>>,
+    /// Exact raw wasmparser `ValType` for every local (params then declared locals).
+    pub local_val_types: Vec<wasmparser::ValType>,
 }
 
 /// The function bodies of a module, plus what the optimizer may assume.
@@ -95,9 +97,11 @@ pub fn function_bodies(bytes: &[u8]) -> Result<ModuleInfo<'_>, String> {
                     .and_then(|t| t.as_ref())
                     .ok_or_else(|| format!("function {} has no function type", index))?;
                 let mut local_types: Vec<Option<Ty>> = params.iter().map(|t| to_ty(*t)).collect();
+                let mut local_val_types: Vec<wasmparser::ValType> = params.to_vec();
                 for l in body.get_locals_reader().map_err(|e| e.to_string())? {
                     let (count, vt) = l.map_err(|e| e.to_string())?;
                     local_types.extend(std::iter::repeat(to_ty(vt)).take(count as usize));
+                    local_val_types.extend(std::iter::repeat(vt).take(count as usize));
                 }
                 let base = body.range().start;
                 let mut op_offsets = Vec::new();
@@ -112,6 +116,7 @@ pub fn function_bodies(bytes: &[u8]) -> Result<ModuleInfo<'_>, String> {
                     bytes: &bytes[body.range()],
                     op_offsets,
                     local_types,
+                    local_val_types,
                 });
             }
             _ => {}
@@ -197,7 +202,9 @@ pub fn optimize_module(bytes: &[u8], rules: &[Rule]) -> Result<(Vec<u8>, Stats),
         let mut changed = current.is_some();
 
         let candidate = current.as_deref().unwrap_or(f.bytes);
-        if let Ok((gc_new, gc_stats)) = crate::wasmgc::optimize_wasmgc_body(candidate) {
+        if let Ok((gc_new, gc_stats)) =
+            crate::wasmgc::optimize_wasmgc_body_with_locals(candidate, &f.local_val_types)
+        {
             if gc_stats.rewrites > 0 {
                 if !changed {
                     stats.functions_changed += 1;

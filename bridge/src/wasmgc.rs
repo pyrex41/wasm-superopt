@@ -2,8 +2,8 @@
 //!
 //! Runs on raw function bodies alongside the core `i32`/`i64` window optimizer:
 //!   1. `ref.i31; drop` -> `drop` (dead i31 boxing elimination)
-//!   2. `i31.get_s; ref.i31` -> (empty) (exact i31 round-trip cancellation)
-//!   3. `i31.get_u; ref.i31` -> (empty) (exact i31 round-trip cancellation)
+//!   2. `i31.get_s; ref.i31` -> (empty) when operand is known non-null `(ref i31)`
+//!   3. `i31.get_u; ref.i31` -> (empty) when operand is known non-null `(ref i31)`
 //!   4. `local.get X; ref.cast T` -> `local.get X` when local X is already
 //!      known to hold a `(ref T)` in the current basic block (from `struct.new T`
 //!      or a prior `ref.cast T` into X).
@@ -33,6 +33,8 @@ struct ScopeFacts {
     func_local: HashMap<u32, u32>,
     /// Known closure struct field-0 funcref: local_idx -> (struct_type_idx, func_idx)
     closure_fn: HashMap<u32, (u32, u32)>,
+    /// Locals known to hold a non-null `(ref i31)`
+    i31_non_null: HashSet<u32>,
 }
 
 impl ScopeFacts {
@@ -40,12 +42,14 @@ impl ScopeFacts {
         self.ref_type.clear();
         self.func_local.clear();
         self.closure_fn.clear();
+        self.i31_non_null.clear();
     }
 
     fn invalidate_local(&mut self, local_index: u32) {
         self.ref_type.remove(&local_index);
         self.func_local.remove(&local_index);
         self.closure_fn.remove(&local_index);
+        self.i31_non_null.remove(&local_index);
     }
 }
 
@@ -162,6 +166,13 @@ fn is_branch_or_control(op: &Operator<'_>) -> bool {
 /// Returns `(new_body, stats)`. If `stats.rewrites == 0`, returns the original
 /// bytes untouched.
 pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), String> {
+    optimize_wasmgc_body_with_locals(body, &[])
+}
+
+pub fn optimize_wasmgc_body_with_locals(
+    body: &[u8],
+    local_val_types: &[wasmparser::ValType],
+) -> Result<(Vec<u8>, WasmGcStats), String> {
     let fb = FunctionBody::new(BinaryReader::new(body, 0));
     let mut r = fb.get_operators_reader().map_err(|e| e.to_string())?;
     let code_start = r.original_position();
@@ -190,10 +201,14 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
         facts: ScopeFacts::default(),
         modified: HashSet::new(),
     }];
-    // Track top-of-stack concrete struct type if immediately produced: (type_idx, non_null)
+    // Track top-of-stack dynamic concrete struct type: (type_idx, non_null)
     let mut tos_type: Option<(u32, bool)> = None;
+    // Track top-of-stack static Wasm concrete struct type: (type_idx, non_null)
+    let mut tos_static_type: Option<(u32, bool)> = None;
     // Track top-of-stack funcref if immediately produced
     let mut tos_func: Option<u32> = None;
+    // Track whether top-of-stack is guaranteed non-null `(ref i31)`
+    let mut tos_non_null_i31 = false;
 
     let mut i = 0;
     while i < ops.len() {
@@ -209,6 +224,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                 });
                 tos_type = None;
                 tos_func = None;
+                tos_non_null_i31 = false;
                 i += 1;
                 continue;
             }
@@ -226,6 +242,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                 });
                 tos_type = None;
                 tos_func = None;
+                tos_non_null_i31 = false;
                 i += 1;
                 continue;
             }
@@ -240,6 +257,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                 }
                 tos_type = None;
                 tos_func = None;
+                tos_non_null_i31 = false;
                 i += 1;
                 continue;
             }
@@ -256,6 +274,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                 }
                 tos_type = None;
                 tos_func = None;
+                tos_non_null_i31 = false;
                 i += 1;
                 continue;
             }
@@ -266,6 +285,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
             | Operator::BrOnCastFail { .. } => {
                 tos_type = None;
                 tos_func = None;
+                tos_non_null_i31 = false;
                 i += 1;
                 continue;
             }
@@ -279,6 +299,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                 scopes.last_mut().unwrap().facts.clear();
                 tos_type = None;
                 tos_func = None;
+                tos_non_null_i31 = false;
                 i += 1;
                 continue;
             }
@@ -290,18 +311,31 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
             patches.push((s, e, Vec::new()));
             tos_type = None;
             tos_func = None;
+            tos_non_null_i31 = false;
             i += 2;
             continue;
         }
 
+        if matches!(op, Operator::RefI31) {
+            tos_type = None;
+            tos_func = None;
+            tos_non_null_i31 = true;
+            i += 1;
+            continue;
+        }
+
         // Pattern 2: i31.get_s / i31.get_u followed by ref.i31 -> cancel both
-        if matches!(op, Operator::I31GetS | Operator::I31GetU)
+        // ONLY sound when the operand is guaranteed non-null `(ref i31)`;
+        // otherwise `i31.get_s/u` traps on null and removing it would drop the trap.
+        if tos_non_null_i31
+            && matches!(op, Operator::I31GetS | Operator::I31GetU)
             && i + 1 < ops.len()
             && matches!(ops[i + 1].2, Operator::RefI31)
         {
             patches.push((s, ops[i + 1].1, Vec::new()));
             tos_type = None;
             tos_func = None;
+            tos_non_null_i31 = true;
             i += 2;
             continue;
         }
@@ -316,6 +350,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                         patches.push((s, ops[i + 1].1, rep));
                         tos_type = None;
                         tos_func = None;
+                        tos_non_null_i31 = false;
                         i += 2;
                         continue;
                     }
@@ -326,6 +361,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                         scopes.last_mut().unwrap().facts.clear();
                         tos_type = None;
                         tos_func = None;
+                        tos_non_null_i31 = false;
                         i += 2;
                         continue;
                     }
@@ -375,6 +411,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                         }
                         tos_type = None;
                         tos_func = None;
+                        tos_non_null_i31 = false;
                         i += 9;
                         continue;
                     }
@@ -392,8 +429,10 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                             cur.facts.ref_type.insert(local_index, (c_ty, true));
                             cur.facts.closure_fn.insert(local_index, (c_ty, *function_index));
                             cur.facts.func_local.remove(&local_index);
+                            cur.facts.i31_non_null.remove(&local_index);
                             tos_type = None;
                             tos_func = None;
+                            tos_non_null_i31 = false;
                             i += 4;
                             continue;
                         }
@@ -403,8 +442,10 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                             cur.facts.ref_type.insert(local_index, (c_ty, true));
                             cur.facts.closure_fn.insert(local_index, (c_ty, *function_index));
                             cur.facts.func_local.remove(&local_index);
+                            cur.facts.i31_non_null.remove(&local_index);
                             tos_type = Some((c_ty, true));
                             tos_func = None;
+                            tos_non_null_i31 = false;
                             i += 4;
                             continue;
                         }
@@ -415,6 +456,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
 
             tos_func = Some(*function_index);
             tos_type = None;
+            tos_non_null_i31 = false;
             i += 1;
             continue;
         }
@@ -461,6 +503,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                                     patches.push((s, ops[i + 2].1, rep));
                                     tos_type = None;
                                     tos_func = None;
+                                    tos_non_null_i31 = false;
                                     i += 3;
                                     continue;
                                 }
@@ -471,6 +514,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                                     scopes.last_mut().unwrap().facts.clear();
                                     tos_type = None;
                                     tos_func = None;
+                                    tos_non_null_i31 = false;
                                     i += 3;
                                     continue;
                                 }
@@ -495,6 +539,8 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                 {
                     if let Some(tidx) = idx.as_module_index() {
                         // Scan for matching `end` with no nested control/branch ops
+                        // and no writes to the tested local `$x` (which could turn a
+                        // failing ref.test into a succeeding ref.cast after `end`).
                         let mut end_idx = None;
                         let mut k = i + 4;
                         while k < ops.len() {
@@ -503,6 +549,14 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                                 break;
                             }
                             if is_branch_or_control(&ops[k].2) {
+                                break;
+                            }
+                            if matches!(
+                                ops[k].2,
+                                Operator::LocalSet { local_index: l }
+                                    | Operator::LocalTee { local_index: l }
+                                    if l == *local_index
+                            ) {
                                 break;
                             }
                             k += 1;
@@ -542,6 +596,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                                         patches.push((s, ops[ei + 2].1, rep));
                                         tos_type = Some((tidx, true));
                                         tos_func = None;
+                                        tos_non_null_i31 = false;
                                         i = ei + 3;
                                         continue;
                                     }
@@ -560,14 +615,18 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                     if matches!(hty, wasmparser::HeapType::Concrete(idx) if idx.as_module_index() == Some(*struct_type_index)) {
                         patches.push((ops[i + 1].0, ops[i + 1].1, Vec::new()));
                         tos_type = Some((*struct_type_index, true));
+                        tos_static_type = Some((*struct_type_index, true));
                         tos_func = None;
+                        tos_non_null_i31 = false;
                         i += 2;
                         continue;
                     }
                 }
             }
             tos_type = Some((*struct_type_index, true));
+            tos_static_type = Some((*struct_type_index, true));
             tos_func = None;
+            tos_non_null_i31 = false;
             i += 1;
             continue;
         }
@@ -580,7 +639,9 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                         // drop; i32.const 1
                         patches.push((s, e, vec![0x1a, 0x41, 0x01]));
                         tos_type = None;
+                        tos_static_type = None;
                         tos_func = None;
+                        tos_non_null_i31 = false;
                         i += 1;
                         continue;
                     }
@@ -588,19 +649,45 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
             }
         }
 
-        // Pattern 4: redundant ref.cast $T when TOS is already known to be (ref $T)
+        // Pattern 4: redundant ref.cast $T when TOS is known (ref $T) AND static Wasm type is compatible
         if let Operator::RefCastNonNull { hty } | Operator::RefCastNullable { hty } = op {
             let is_non_null = matches!(op, Operator::RefCastNonNull { .. });
+            if let Operator::RefCastNonNull {
+                hty: wasmparser::HeapType::Abstract { ty: wasmparser::AbstractHeapType::I31, .. },
+            } = op
+            {
+                tos_type = None;
+                tos_static_type = None;
+                tos_func = None;
+                tos_non_null_i31 = true;
+                i += 1;
+                continue;
+            }
             if let wasmparser::HeapType::Concrete(idx) = hty {
                 if let Some(tidx) = idx.as_module_index() {
-                    let redundant = if is_non_null {
-                        tos_type == Some((tidx, true))
-                    } else {
-                        matches!(tos_type, Some((t, _)) if t == tidx)
+                    let next_accepts_nullable_t = i + 1 < ops.len()
+                        && matches!(
+                            ops[i + 1].2,
+                            Operator::StructGet { struct_type_index, .. }
+                            | Operator::StructGetS { struct_type_index, .. }
+                            | Operator::StructGetU { struct_type_index, .. }
+                                if struct_type_index == tidx
+                        );
+                    let static_ok = match tos_static_type {
+                        Some((t, true)) if t == tidx => true,
+                        Some((t, false)) if t == tidx && (!is_non_null || next_accepts_nullable_t) => true,
+                        _ => false,
                     };
+                    let redundant = static_ok
+                        && if is_non_null {
+                            tos_type == Some((tidx, true))
+                        } else {
+                            matches!(tos_type, Some((t, _)) if t == tidx)
+                        };
                     if redundant {
                         patches.push((s, e, Vec::new()));
                         tos_func = None;
+                        tos_non_null_i31 = false;
                         i += 1;
                         continue;
                     }
@@ -612,21 +699,25 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                             {
                                 patches.push((ops[i + 1].0, ops[i + 1].1, Vec::new()));
                                 tos_type = Some((tidx, is_non_null));
+                                tos_static_type = Some((tidx, is_non_null));
                                 tos_func = None;
+                                tos_non_null_i31 = false;
                                 i += 2;
                                 continue;
                             }
                         }
                     }
                     tos_type = Some((tidx, is_non_null));
+                    tos_static_type = Some((tidx, is_non_null));
                     tos_func = None;
+                    tos_non_null_i31 = false;
                     i += 1;
                     continue;
                 }
             }
         }
 
-        // Track local.set / local.tee of a known concrete struct type or funcref
+        // Track local.set / local.tee of a known concrete struct type, funcref, or non-null i31
         match op {
             Operator::LocalSet { local_index } => {
                 let cur = scopes.last_mut().unwrap();
@@ -641,9 +732,16 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                 } else {
                     cur.facts.func_local.remove(local_index);
                 }
+                if tos_non_null_i31 {
+                    cur.facts.i31_non_null.insert(*local_index);
+                } else {
+                    cur.facts.i31_non_null.remove(local_index);
+                }
                 cur.facts.closure_fn.remove(local_index);
                 tos_type = None;
+                tos_static_type = None;
                 tos_func = None;
+                tos_non_null_i31 = false;
             }
             Operator::LocalTee { local_index } => {
                 let cur = scopes.last_mut().unwrap();
@@ -658,16 +756,42 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                 } else {
                     cur.facts.func_local.remove(local_index);
                 }
+                if tos_non_null_i31 {
+                    cur.facts.i31_non_null.insert(*local_index);
+                } else {
+                    cur.facts.i31_non_null.remove(local_index);
+                }
                 cur.facts.closure_fn.remove(local_index);
+                tos_static_type = match local_val_types.get(*local_index as usize) {
+                    Some(wasmparser::ValType::Ref(rt)) => match rt.heap_type() {
+                        wasmparser::HeapType::Concrete(idx) => {
+                            idx.as_module_index().map(|tidx| (tidx, !rt.is_nullable()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
             }
             Operator::LocalGet { local_index } => {
                 let cur = scopes.last().unwrap();
                 tos_type = cur.facts.ref_type.get(local_index).copied();
+                tos_static_type = match local_val_types.get(*local_index as usize) {
+                    Some(wasmparser::ValType::Ref(rt)) => match rt.heap_type() {
+                        wasmparser::HeapType::Concrete(idx) => {
+                            idx.as_module_index().map(|tidx| (tidx, !rt.is_nullable()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 tos_func = cur.facts.func_local.get(local_index).copied();
+                tos_non_null_i31 = cur.facts.i31_non_null.contains(local_index);
             }
             _ => {
                 tos_type = None;
+                tos_static_type = None;
                 tos_func = None;
+                tos_non_null_i31 = false;
             }
         }
 
@@ -817,7 +941,18 @@ mod tests {
         let orig = build_gc_module(&[t_s.clone(), t_f.clone()], &[1], &[f0.clone()]);
         validate_gc(&orig);
 
-        let (opt_f0, stats) = optimize_wasmgc_body(&f0).unwrap();
+        let local_types = vec![
+            wasmparser::ValType::I32,
+            wasmparser::ValType::Ref(
+                wasmparser::RefType::new(
+                    true,
+                    wasmparser::HeapType::Concrete(wasmparser::UnpackedIndex::Module(0)),
+                )
+                .unwrap(),
+            ),
+            wasmparser::ValType::I32,
+        ];
+        let (opt_f0, stats) = optimize_wasmgc_body_with_locals(&f0, &local_types).unwrap();
         assert_eq!(stats.rewrites, 1);
         let opt_mod = build_gc_module(&[t_s, t_f], &[1], &[opt_f0]);
         validate_gc(&opt_mod);
@@ -847,7 +982,18 @@ mod tests {
         let orig = build_gc_module(&[t_s.clone(), t_f.clone()], &[1], &[f0.clone()]);
         validate_gc(&orig);
 
-        let (opt_f0, stats) = optimize_wasmgc_body(&f0).unwrap();
+        let local_types = vec![
+            wasmparser::ValType::I32,
+            wasmparser::ValType::Ref(
+                wasmparser::RefType::new(
+                    true,
+                    wasmparser::HeapType::Concrete(wasmparser::UnpackedIndex::Module(0)),
+                )
+                .unwrap(),
+            ),
+            wasmparser::ValType::I32,
+        ];
+        let (opt_f0, stats) = optimize_wasmgc_body_with_locals(&f0, &local_types).unwrap();
         assert_eq!(stats.rewrites, 1, "expected br_on_cast fusion");
         assert!(opt_f0.windows(2).any(|w| w == [0xfb, 0x18]));
         let opt_mod = build_gc_module(&[t_s, t_f], &[1], &[opt_f0]);
@@ -894,7 +1040,18 @@ mod tests {
         let orig = build_gc_module(&[t_vec.clone(), t_f.clone()], &[1], &[f0.clone()]);
         validate_gc(&orig);
 
-        let (opt_f0, stats) = optimize_wasmgc_body(&f0).unwrap();
+        let local_types = vec![
+            wasmparser::ValType::I32,
+            wasmparser::ValType::Ref(
+                wasmparser::RefType::new(
+                    true,
+                    wasmparser::HeapType::Concrete(wasmparser::UnpackedIndex::Module(0)),
+                )
+                .unwrap(),
+            ),
+            wasmparser::ValType::I32,
+        ];
+        let (opt_f0, stats) = optimize_wasmgc_body_with_locals(&f0, &local_types).unwrap();
         assert_eq!(
             stats.rewrites, 2,
             "expected loop-invariant ref.cast and ref.test to be eliminated"
@@ -986,6 +1143,95 @@ mod tests {
         assert_eq!(
             stats.rewrites, 0,
             "type fact in then-branch must not leak into else-branch or after end"
+        );
+    }
+
+    #[test]
+    fn nullable_i31_roundtrip_is_not_eliminated() {
+        // type 0: (func (param i31ref) (result (ref i31)))
+        // local.get 0; i31.get_s; ref.i31; end
+        // Removing i31.get_s; ref.i31 would drop the null trap and fail typechecking!
+        let t_f = vec![0x60, 0x01, 0x6c, 0x01, 0x64, 0x6c];
+        let f0 = vec![
+            0x00,
+            0x20, 0x00, // local.get 0 (nullable i31ref)
+            0xfb, 0x1d, // i31.get_s (traps on null)
+            0xfb, 0x1c, // ref.i31
+            0x0b,
+        ];
+        let orig = build_gc_module(&[t_f], &[0], &[f0.clone()]);
+        validate_gc(&orig);
+
+        let (_opt_f0, stats) = optimize_wasmgc_body(&f0).unwrap();
+        assert_eq!(
+            stats.rewrites, 0,
+            "i31.get_s; ref.i31 must NOT be eliminated on nullable i31ref"
+        );
+    }
+
+    #[test]
+    fn non_null_i31_roundtrip_is_eliminated_and_validates() {
+        // type 0: (func (param i32) (result (ref i31)))
+        // local.get 0; ref.i31; i31.get_s; ref.i31; end
+        let t_f = vec![0x60, 0x01, 0x7f, 0x01, 0x64, 0x6c];
+        let f0 = vec![
+            0x00,
+            0x20, 0x00, // local.get 0
+            0xfb, 0x1c, // ref.i31 (known non-null (ref i31))
+            0xfb, 0x1d, // i31.get_s
+            0xfb, 0x1c, // ref.i31
+            0x0b,
+        ];
+        let orig = build_gc_module(&[t_f.clone()], &[0], &[f0.clone()]);
+        validate_gc(&orig);
+
+        let local_types = vec![
+            wasmparser::ValType::I32,
+            wasmparser::ValType::Ref(
+                wasmparser::RefType::new(
+                    true,
+                    wasmparser::HeapType::Concrete(wasmparser::UnpackedIndex::Module(0)),
+                )
+                .unwrap(),
+            ),
+            wasmparser::ValType::I32,
+        ];
+        let (opt_f0, stats) = optimize_wasmgc_body_with_locals(&f0, &local_types).unwrap();
+        assert_eq!(stats.rewrites, 1, "expected non-null i31 round-trip cancellation");
+        let opt_mod = build_gc_module(&[t_f], &[0], &[opt_f0]);
+        validate_gc(&opt_mod);
+    }
+
+    #[test]
+    fn br_on_cast_fusion_skipped_when_err_arm_writes_tested_local() {
+        // type 0: (struct (field i32))
+        let t_s = vec![0x5f, 0x01, 0x7f, 0x00];
+        // type 1: (func (param eqref) (result i32))
+        let t_f = vec![0x60, 0x01, 0x6d, 0x01, 0x7f];
+        // local.get 0; ref.test (ref 0); i32.eqz; if; i32.const 42; struct.new 0; local.set 0; end;
+        // local.get 0; ref.cast (ref 0); struct.get 0 0; end
+        let f0 = vec![
+            0x00,
+            0x20, 0x00, // local.get 0
+            0xfb, 0x14, 0x00, // ref.test (ref 0)
+            0x45, // i32.eqz
+            0x04, 0x40, // if
+            0x41, 0x2a, // i32.const 42
+            0xfb, 0x00, 0x00, // struct.new 0
+            0x21, 0x00, // local.set 0  <-- writes tested local!
+            0x0b, // end
+            0x20, 0x00, // local.get 0
+            0xfb, 0x16, 0x00, // ref.cast (ref 0)
+            0xfb, 0x02, 0x00, 0x00, // struct.get 0 0
+            0x0b,
+        ];
+        let orig = build_gc_module(&[t_s, t_f], &[1], &[f0.clone()]);
+        validate_gc(&orig);
+
+        let (_opt_f0, stats) = optimize_wasmgc_body(&f0).unwrap();
+        assert_eq!(
+            stats.rewrites, 0,
+            "br_on_cast fusion must NOT fire when error arm modifies tested local"
         );
     }
 }

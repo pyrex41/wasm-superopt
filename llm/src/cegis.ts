@@ -45,6 +45,8 @@ export interface CegisAttemptRecord {
   failureStage?: string;
   failureDetail?: string;
   smtVerification?: SmtVerificationResult;
+  /** Optional advisory check of LLM-authored smt2Proof / simulationProof; NEVER grants verified=true on its own. */
+  advisoryProof?: SmtVerificationResult;
   proofObligations: ProofObligations;
   llmMs: number;
 }
@@ -283,29 +285,37 @@ export async function runLlmCegis(opts: {
       instructions: proposal.instructions,
     };
 
+    // Authoritative equivalence gate: ALWAYS verify the actual original WAT against
+    // the candidate Wasm instructions via Rosette + Z3. Never trust LLM-authored
+    // smt2Proof / simulationProof scripts to bypass equivalence verification, since
+    // an arbitrary script (e.g. `(assert false) (check-sat)`) is not mechanically
+    // tied to `opts.targetFn.originalWat` or `optSpec`.
     let smt: SmtVerificationResult;
+    try {
+      smt = (await runRosetteCli('verify', {
+        orig: opts.targetFn.originalWat,
+        opt: optSpec,
+        helperFunctions: opts.helperFunctions ?? [],
+        ...(opts.boundLo !== undefined ? { boundLo: opts.boundLo } : {}),
+        ...(opts.boundHi !== undefined ? { boundHi: opts.boundHi } : {}),
+      })) as unknown as SmtVerificationResult;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      smt = {
+        verified: false,
+        status: 'error',
+        proofKind: 'unavailable',
+        error: msg,
+      };
+    }
+
+    // Optional advisory check on LLM-authored proof scripts (recorded for inspection only,
+    // never used to grant `verified: true`).
+    let advisoryProof: SmtVerificationResult | undefined;
     if (proposal.smt2Proof && proposal.smt2Proof.includes('(check-sat)')) {
-      smt = await runZ3Smt2Prover(proposal.smt2Proof.trim());
+      advisoryProof = await runZ3Smt2Prover(proposal.smt2Proof.trim());
     } else if (proposal.simulationProof && proposal.simulationProof.trim().startsWith('(simulation')) {
-      smt = await runSimulationProver(proposal.simulationProof.trim());
-    } else {
-      try {
-        smt = (await runRosetteCli('verify', {
-          orig: opts.targetFn.originalWat,
-          opt: optSpec,
-          helperFunctions: opts.helperFunctions ?? [],
-          ...(opts.boundLo !== undefined ? { boundLo: opts.boundLo } : {}),
-          ...(opts.boundHi !== undefined ? { boundHi: opts.boundHi } : {}),
-        })) as unknown as SmtVerificationResult;
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        smt = {
-          verified: false,
-          status: 'error',
-          proofKind: 'unavailable',
-          error: msg,
-        };
-      }
+      advisoryProof = await runSimulationProver(proposal.simulationProof.trim());
     }
 
     if (smt.verified) {
@@ -317,6 +327,7 @@ export async function runLlmCegis(opts: {
         instructions: proposal.instructions,
         extraLocals: proposal.extraLocals,
         smtVerification: smt,
+        ...(advisoryProof ? { advisoryProof } : {}),
         proofObligations: proposal.proofObligations,
         llmMs,
       };
@@ -346,6 +357,7 @@ export async function runLlmCegis(opts: {
       failureStage: 'z3-smt',
       failureDetail: detail,
       smtVerification: smt,
+      ...(advisoryProof ? { advisoryProof } : {}),
       proofObligations: proposal.proofObligations,
       llmMs,
     };

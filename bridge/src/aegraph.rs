@@ -1715,7 +1715,12 @@ pub fn optimize_wasmgc_aegraph_body(
     let mut g = AEGraph::new();
     let mut stack: Vec<Option<EId>> = Vec::new();
     let mut locals: HashMap<u32, EId> = HashMap::new();
-    let mut static_struct_type: HashMap<EId, u32> = HashMap::new();
+    // Static Wasm concrete struct type of the value immediately on top of stack:
+    // `Some((type_idx, non_null))` ONLY when the immediately preceding op statically
+    // produced `(ref $T)` or `(ref null $T)` on the Wasm operand stack (e.g. `struct.new`,
+    // `ref.cast`). Keying this on the stack slot rather than the e-class `EId` prevents
+    // unifying an `eqref` local with a cast e-class and illegally dropping a later `ref.cast`.
+    let mut tos_static_struct: Option<(u32, bool)> = None;
     let mut ctrl_stack: Vec<CtrlFrame> = Vec::new();
 
     // Patches as (byte_start, byte_end, replacement_bytes).
@@ -1729,6 +1734,8 @@ pub fn optimize_wasmgc_aegraph_body(
 
     for i in 0..ops.len() {
         let (s, e, ref op) = ops[i];
+        let prev_tos_static = tos_static_struct;
+        tos_static_struct = None;
         match op {
             Operator::Block { .. } => {
                 g.push_scope();
@@ -1934,9 +1941,9 @@ pub fn optimize_wasmgc_aegraph_body(
                     }
                 }
                 args.reverse();
+                tos_static_struct = Some((*struct_type_index, true));
                 if all_known {
                     let id = g.add(ENode::StructNew(*struct_type_index, args));
-                    static_struct_type.insert(g.find(id), *struct_type_index);
                     stack.push(Some(id));
                 } else {
                     stack.push(None);
@@ -2033,23 +2040,29 @@ pub fn optimize_wasmgc_aegraph_body(
                 stack.push(a.zip(b).map(|(a, b)| g.add(ENode::RefEq(a, b))));
             }
             Operator::RefCastNonNull { hty } | Operator::RefCastNullable { hty } => {
+                let is_non_null = matches!(op, Operator::RefCastNonNull { .. });
                 let val = stack.pop().flatten();
-                if let (Some(v), HeapType::Concrete(idx)) = (val, hty) {
+                if let HeapType::Concrete(idx) = hty {
                     if let Some(ty) = idx.as_module_index() {
-                        let v_root = g.find(v);
-                        let res = g.add(ENode::RefCast(ty, v_root));
-                        if res == v_root
-                            && static_struct_type.get(&v_root) == Some(&ty)
-                            && s >= last_patched_end
-                        {
-                            patches.push((s, e, Vec::new()));
-                            last_patched_end = e;
-                            stats.ref_casts_eliminated += 1;
-                            stats.rewrites += 1;
+                        let static_ok = if is_non_null {
+                            prev_tos_static == Some((ty, true))
+                        } else {
+                            matches!(prev_tos_static, Some((t, _)) if t == ty)
+                        };
+                        if let Some(v) = val {
+                            let v_root = g.find(v);
+                            let res = g.add(ENode::RefCast(ty, v_root));
+                            if res == v_root && static_ok && s >= last_patched_end {
+                                patches.push((s, e, Vec::new()));
+                                last_patched_end = e;
+                                stats.ref_casts_eliminated += 1;
+                                stats.rewrites += 1;
+                            }
+                            tos_static_struct = Some((ty, is_non_null || prev_tos_static == Some((ty, true))));
+                            stack.push(Some(res));
+                            continue;
                         }
-                        static_struct_type.insert(g.find(res), ty);
-                        stack.push(Some(res));
-                        continue;
+                        tos_static_struct = Some((ty, is_non_null));
                     }
                 }
                 stack.push(None);
