@@ -2,6 +2,7 @@
 //! `window.rs`: find every function body in an arbitrary module, hand its
 //! bytes and operator offsets to the core, and re-emit the module.
 
+use crate::aegraph::{self, GcTypeInfo};
 use crate::learn::Miner;
 use crate::window::{self, Rule, Stats, Ty};
 use std::collections::HashMap;
@@ -34,6 +35,8 @@ pub struct ModuleInfo<'a> {
     /// Memory 0 is an ordinary 32-bit memory (or there is none), so loads
     /// and stores can be modelled. Memory64 addresses are i64: left alone.
     pub model_memory: bool,
+    /// WasmGC struct field immutability & arity metadata from the Type section.
+    pub gc_types: GcTypeInfo,
 }
 
 /// Enumerate the function bodies of any valid module. Nothing about the
@@ -44,6 +47,7 @@ pub fn function_bodies(bytes: &[u8]) -> Result<ModuleInfo<'_>, String> {
     let mut memory0_is_64: Option<bool> = None;
     // Type index -> params (None for struct/array types, which keep their slot).
     let mut types: Vec<Option<Vec<ValType>>> = Vec::new();
+    let mut gc_types = GcTypeInfo::default();
     let mut func_types: Vec<u32> = Vec::new();
     let mut out = Vec::new();
     for payload in Parser::new(0).parse_all(bytes) {
@@ -51,8 +55,15 @@ pub fn function_bodies(bytes: &[u8]) -> Result<ModuleInfo<'_>, String> {
             Payload::TypeSection(reader) => {
                 for rec in reader {
                     for sub in rec.map_err(|e| e.to_string())?.into_types() {
+                        let ty_idx = types.len() as u32;
                         types.push(match sub.composite_type.inner {
                             CompositeInnerType::Func(f) => Some(f.params().to_vec()),
+                            CompositeInnerType::Struct(s) => {
+                                let imm: Vec<bool> = s.fields.iter().map(|f| !f.mutable).collect();
+                                gc_types.struct_arity.insert(ty_idx, imm.len());
+                                gc_types.struct_field_immutable.insert(ty_idx, imm);
+                                None
+                            }
                             _ => None,
                         });
                     }
@@ -106,7 +117,11 @@ pub fn function_bodies(bytes: &[u8]) -> Result<ModuleInfo<'_>, String> {
             _ => {}
         }
     }
-    Ok(ModuleInfo { funcs: out, model_memory: memory0_is_64 != Some(true) })
+    Ok(ModuleInfo {
+        funcs: out,
+        model_memory: memory0_is_64 != Some(true),
+        gc_types,
+    })
 }
 
 /// Re-emit a module with some function bodies replaced; every other section
@@ -178,19 +193,35 @@ pub fn optimize_module(bytes: &[u8], rules: &[Rule]) -> Result<(Vec<u8>, Stats),
             &mut stats,
             &mut warn,
         );
-        let candidate = win_new.as_deref().unwrap_or(f.bytes);
+        let mut current: Option<Vec<u8>> = win_new;
+        let mut changed = current.is_some();
+
+        let candidate = current.as_deref().unwrap_or(f.bytes);
         if let Ok((gc_new, gc_stats)) = crate::wasmgc::optimize_wasmgc_body(candidate) {
             if gc_stats.rewrites > 0 {
-                if win_new.is_none() {
+                if !changed {
                     stats.functions_changed += 1;
+                    changed = true;
                 }
                 stats.windows_rewritten += gc_stats.rewrites;
                 stats.bytes_after = stats.bytes_after.saturating_sub(gc_stats.bytes_saved);
-                new_bodies.insert(index, gc_new);
-                continue;
+                current = Some(gc_new);
             }
         }
-        if let Some(new) = win_new {
+
+        let candidate = current.as_deref().unwrap_or(f.bytes);
+        if let Ok((ae_new, ae_stats)) = aegraph::optimize_wasmgc_aegraph_body(candidate, &info.gc_types) {
+            if ae_stats.rewrites > 0 {
+                if !changed {
+                    stats.functions_changed += 1;
+                }
+                stats.windows_rewritten += ae_stats.rewrites;
+                stats.bytes_after = stats.bytes_after.saturating_sub(ae_stats.bytes_saved);
+                current = Some(ae_new);
+            }
+        }
+
+        if let Some(new) = current {
             new_bodies.insert(index, new);
         }
     }

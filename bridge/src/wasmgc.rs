@@ -9,6 +9,16 @@
 //!      or a prior `ref.cast T` into X).
 //!   5. `struct.new T; ref.cast T` -> `struct.new T` (redundant cast on fresh struct)
 //!   6. `ref.cast T; ref.cast T` -> `ref.cast T` (idempotent cast elimination)
+//!   7. `ref.test T` on known non-null `(ref T)` -> `drop; i32.const 1`
+//!   8. `ref.func $f; (return_)call_ref $T` -> `(return_)call $f` (direct beta-reduction)
+//!   9. Immediate closure allocation + invocation:
+//!      `ref.func $f; <env>; struct.new $C; local.tee $c; struct.get $C 1; <arg>;
+//!       local.get $c; struct.get $C 0; (return_)call_ref $Fn1`
+//!      -> `<env>; <arg>; (return_)call $f` when `$c` is dead after the call, or
+//!      devirtualizes `local.get $c; struct.get $C 0; (return_)call_ref $Fn1` -> `(return_)call $f`.
+//!  10. `local.get $x; ref.test (ref $T); i32.eqz; if; <err>; end; local.get $x; ref.cast (ref $T)`
+//!      -> `block (result (ref $T)); local.get $x; br_on_cast 0 (ref null any) (ref $T);
+//!          drop; <err>; unreachable; end` (`br_on_cast` fusion).
 //!
 //! Every rewritten module is still re-validated by `wasmparser::Validator`.
 
@@ -19,6 +29,70 @@ use wasmparser::{BinaryReader, FunctionBody, Operator};
 pub struct WasmGcStats {
     pub rewrites: usize,
     pub bytes_saved: usize,
+}
+
+fn encode_uleb128(mut v: u32, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn encode_sleb128_i32(mut v: i32, out: &mut Vec<u8>) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0);
+        if done {
+            out.push(byte);
+            break;
+        } else {
+            out.push(byte | 0x80);
+        }
+    }
+}
+
+fn is_pure_push_op(op: &Operator<'_>) -> bool {
+    matches!(
+        op,
+        Operator::LocalGet { .. }
+            | Operator::GlobalGet { .. }
+            | Operator::RefNull { .. }
+            | Operator::I32Const { .. }
+            | Operator::I64Const { .. }
+            | Operator::F32Const { .. }
+            | Operator::F64Const { .. }
+            | Operator::StructNewDefault { .. }
+    )
+}
+
+fn is_branch_or_control(op: &Operator<'_>) -> bool {
+    matches!(
+        op,
+        Operator::Block { .. }
+            | Operator::Loop { .. }
+            | Operator::If { .. }
+            | Operator::Else
+            | Operator::End
+            | Operator::TryTable { .. }
+            | Operator::Br { .. }
+            | Operator::BrIf { .. }
+            | Operator::BrTable { .. }
+            | Operator::BrOnNull { .. }
+            | Operator::BrOnNonNull { .. }
+            | Operator::BrOnCast { .. }
+            | Operator::BrOnCastFail { .. }
+            | Operator::Return
+            | Operator::ReturnCall { .. }
+            | Operator::ReturnCallRef { .. }
+    )
 }
 
 /// Inspect a function body (including local declarations) and apply sound
@@ -40,12 +114,26 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
         ops.push((s, e, op));
     }
 
+    // Precompute last `local.get` index per local for dead-closure elimination.
+    let mut last_local_get: HashMap<u32, usize> = HashMap::new();
+    for (idx, (_, _, op)) in ops.iter().enumerate() {
+        if let Operator::LocalGet { local_index } = op {
+            last_local_get.insert(*local_index, idx);
+        }
+    }
+
     // Collect patches as (byte_start, byte_end, replacement_bytes)
     let mut patches: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-    // Per-basic-block known concrete struct type for locals: local_idx -> type_idx
-    let mut known_ref_type: HashMap<u32, u32> = HashMap::new();
-    // Track top-of-stack concrete struct type if immediately produced
-    let mut tos_type: Option<u32> = None;
+    // Per-basic-block known concrete struct type for locals: local_idx -> (type_idx, non_null)
+    let mut known_ref_type: HashMap<u32, (u32, bool)> = HashMap::new();
+    // Per-basic-block known funcref for locals: local_idx -> func_idx
+    let mut known_func_local: HashMap<u32, u32> = HashMap::new();
+    // Per-basic-block known closure struct field-0 funcref: local_idx -> (struct_type_idx, func_idx)
+    let mut known_closure_fn: HashMap<u32, (u32, u32)> = HashMap::new();
+    // Track top-of-stack concrete struct type if immediately produced: (type_idx, non_null)
+    let mut tos_type: Option<(u32, bool)> = None;
+    // Track top-of-stack funcref if immediately produced
+    let mut tos_func: Option<u32> = None;
 
     let mut i = 0;
     while i < ops.len() {
@@ -62,13 +150,20 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
             | Operator::Br { .. }
             | Operator::BrIf { .. }
             | Operator::BrTable { .. }
+            | Operator::BrOnNull { .. }
+            | Operator::BrOnNonNull { .. }
+            | Operator::BrOnCast { .. }
+            | Operator::BrOnCastFail { .. }
             | Operator::Return
             | Operator::ReturnCall { .. }
             | Operator::ReturnCallRef { .. }
             | Operator::Throw { .. }
             | Operator::Unreachable => {
                 known_ref_type.clear();
+                known_func_local.clear();
+                known_closure_fn.clear();
                 tos_type = None;
+                tos_func = None;
                 i += 1;
                 continue;
             }
@@ -77,23 +172,274 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
 
         // Pattern 1: ref.i31; drop -> drop
         if matches!(op, Operator::RefI31) && i + 1 < ops.len() && matches!(ops[i + 1].2, Operator::Drop) {
-            // Delete the ref.i31 instruction
             patches.push((s, e, Vec::new()));
             tos_type = None;
+            tos_func = None;
             i += 2;
             continue;
         }
 
         // Pattern 2: i31.get_s / i31.get_u followed by ref.i31 -> cancel both
-        // (Only when we know the value is non-null i31; ref.i31 on i31.get_s is identity)
         if matches!(op, Operator::I31GetS | Operator::I31GetU)
             && i + 1 < ops.len()
             && matches!(ops[i + 1].2, Operator::RefI31)
         {
             patches.push((s, ops[i + 1].1, Vec::new()));
             tos_type = None;
+            tos_func = None;
             i += 2;
             continue;
+        }
+
+        // Pattern 8: ref.func $f; call_ref $T -> call $f  (and return_call_ref -> return_call)
+        if let Operator::RefFunc { function_index } = op {
+            if i + 1 < ops.len() {
+                match ops[i + 1].2 {
+                    Operator::CallRef { .. } => {
+                        let mut rep = vec![0x10]; // call
+                        encode_uleb128(*function_index, &mut rep);
+                        patches.push((s, ops[i + 1].1, rep));
+                        tos_type = None;
+                        tos_func = None;
+                        i += 2;
+                        continue;
+                    }
+                    Operator::ReturnCallRef { .. } => {
+                        let mut rep = vec![0x12]; // return_call
+                        encode_uleb128(*function_index, &mut rep);
+                        patches.push((s, ops[i + 1].1, rep));
+                        known_ref_type.clear();
+                        known_func_local.clear();
+                        known_closure_fn.clear();
+                        tos_type = None;
+                        tos_func = None;
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Pattern 9a: Immediate closure allocation + invocation beta-reduction
+            // ref.func $f; <env>; struct.new $C; local.tee $c; struct.get $C 1; <arg>;
+            // local.get $c; struct.get $C 0; (return_)call_ref $Fn1
+            // -> <env>; <arg>; (return_)call $f   (when $c is not read after i+6)
+            if i + 8 < ops.len()
+                && is_pure_push_op(&ops[i + 1].2)
+                && is_pure_push_op(&ops[i + 5].2)
+            {
+                if let (
+                    Operator::StructNew { struct_type_index: c_ty },
+                    Operator::LocalTee { local_index: c_loc },
+                    Operator::StructGet { struct_type_index: c_ty2, field_index: 1 },
+                    Operator::LocalGet { local_index: c_loc2 },
+                    Operator::StructGet { struct_type_index: c_ty3, field_index: 0 },
+                ) = (
+                    &ops[i + 2].2,
+                    &ops[i + 3].2,
+                    &ops[i + 4].2,
+                    &ops[i + 6].2,
+                    &ops[i + 7].2,
+                ) {
+                    let is_call_ref = matches!(ops[i + 8].2, Operator::CallRef { .. });
+                    let is_ret_call_ref = matches!(ops[i + 8].2, Operator::ReturnCallRef { .. });
+                    let arg_uses_c = matches!(ops[i + 5].2, Operator::LocalGet { local_index } if local_index == *c_loc);
+                    if (is_call_ref || is_ret_call_ref)
+                        && c_ty == c_ty2
+                        && c_ty == c_ty3
+                        && c_loc == c_loc2
+                        && !arg_uses_c
+                        && last_local_get.get(c_loc).copied() == Some(i + 6)
+                    {
+                        let mut rep = Vec::new();
+                        rep.extend_from_slice(&body[ops[i + 1].0..ops[i + 1].1]);
+                        rep.extend_from_slice(&body[ops[i + 5].0..ops[i + 5].1]);
+                        rep.push(if is_ret_call_ref { 0x12 } else { 0x10 });
+                        encode_uleb128(*function_index, &mut rep);
+                        patches.push((s, ops[i + 8].1, rep));
+                        if is_ret_call_ref {
+                            known_ref_type.clear();
+                            known_func_local.clear();
+                            known_closure_fn.clear();
+                        }
+                        tos_type = None;
+                        tos_func = None;
+                        i += 9;
+                        continue;
+                    }
+                }
+            }
+
+            // Record known closure field-0 funcref when stored into a local:
+            // ref.func $f; <env>; struct.new $C; local.set/tee $c
+            if i + 3 < ops.len() && is_pure_push_op(&ops[i + 1].2) {
+                if let Operator::StructNew { struct_type_index: c_ty } = ops[i + 2].2 {
+                    match ops[i + 3].2 {
+                        Operator::LocalSet { local_index } => {
+                            known_ref_type.insert(local_index, (c_ty, true));
+                            known_closure_fn.insert(local_index, (c_ty, *function_index));
+                            known_func_local.remove(&local_index);
+                            tos_type = None;
+                            tos_func = None;
+                            i += 4;
+                            continue;
+                        }
+                        Operator::LocalTee { local_index } => {
+                            known_ref_type.insert(local_index, (c_ty, true));
+                            known_closure_fn.insert(local_index, (c_ty, *function_index));
+                            known_func_local.remove(&local_index);
+                            tos_type = Some((c_ty, true));
+                            tos_func = None;
+                            i += 4;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            tos_func = Some(*function_index);
+            tos_type = None;
+            i += 1;
+            continue;
+        }
+
+        // Pattern 9b & 10: LocalGet-anchored patterns
+        if let Operator::LocalGet { local_index } = op {
+            // Pattern 8b: local.get $x; (return_)call_ref $T -> (return_)call $f
+            if let Some(&fidx) = known_func_local.get(local_index) {
+                if i + 1 < ops.len() {
+                    match ops[i + 1].2 {
+                        Operator::CallRef { .. } => {
+                            let mut rep = vec![0x10];
+                            encode_uleb128(fidx, &mut rep);
+                            patches.push((s, ops[i + 1].1, rep));
+                            tos_type = None;
+                            tos_func = None;
+                            i += 2;
+                            continue;
+                        }
+                        Operator::ReturnCallRef { .. } => {
+                            let mut rep = vec![0x12];
+                            encode_uleb128(fidx, &mut rep);
+                            patches.push((s, ops[i + 1].1, rep));
+                            known_ref_type.clear();
+                            known_func_local.clear();
+                            known_closure_fn.clear();
+                            tos_type = None;
+                            tos_func = None;
+                            i += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Pattern 9b: local.get $c; struct.get $C 0; (return_)call_ref $T -> (return_)call $f
+            if let Some(&(c_ty, fidx)) = known_closure_fn.get(local_index) {
+                if i + 2 < ops.len() {
+                    if let Operator::StructGet { struct_type_index, field_index: 0 } = ops[i + 1].2 {
+                        if struct_type_index == c_ty {
+                            match ops[i + 2].2 {
+                                Operator::CallRef { .. } => {
+                                    let mut rep = vec![0x10];
+                                    encode_uleb128(fidx, &mut rep);
+                                    patches.push((s, ops[i + 2].1, rep));
+                                    tos_type = None;
+                                    tos_func = None;
+                                    i += 3;
+                                    continue;
+                                }
+                                Operator::ReturnCallRef { .. } => {
+                                    let mut rep = vec![0x12];
+                                    encode_uleb128(fidx, &mut rep);
+                                    patches.push((s, ops[i + 2].1, rep));
+                                    known_ref_type.clear();
+                                    known_func_local.clear();
+                                    known_closure_fn.clear();
+                                    tos_type = None;
+                                    tos_func = None;
+                                    i += 3;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pattern 10: br_on_cast fusion
+            // local.get $x; ref.test (ref $T); i32.eqz; if (empty); <err_ops>; end;
+            // local.get $x; ref.cast (ref $T)
+            // -> block (result (ref $T)); local.get $x; br_on_cast 0 (ref null any) (ref $T);
+            //    drop; <err_ops>; unreachable; end
+            if i + 5 < ops.len() {
+                if let (
+                    Operator::RefTestNonNull { hty: wasmparser::HeapType::Concrete(idx) },
+                    Operator::I32Eqz,
+                    Operator::If { blockty: wasmparser::BlockType::Empty },
+                ) = (&ops[i + 1].2, &ops[i + 2].2, &ops[i + 3].2)
+                {
+                    if let Some(tidx) = idx.as_module_index() {
+                        // Scan for matching `end` with no nested control/branch ops
+                        let mut end_idx = None;
+                        let mut k = i + 4;
+                        while k < ops.len() {
+                            if matches!(ops[k].2, Operator::End) {
+                                end_idx = Some(k);
+                                break;
+                            }
+                            if is_branch_or_control(&ops[k].2) {
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if let Some(ei) = end_idx {
+                            if ei + 2 < ops.len() {
+                                if let (
+                                    Operator::LocalGet { local_index: lx2 },
+                                    Operator::RefCastNonNull { hty: wasmparser::HeapType::Concrete(idx2) },
+                                ) = (&ops[ei + 1].2, &ops[ei + 2].2)
+                                {
+                                    if lx2 == local_index && idx2.as_module_index() == Some(tidx) {
+                                        let mut rep = Vec::new();
+                                        // block (result (ref $T))
+                                        rep.push(0x02); // block
+                                        rep.push(0x64); // (ref $T)
+                                        encode_sleb128_i32(tidx as i32, &mut rep);
+                                        // local.get $x
+                                        rep.extend_from_slice(&body[s..e]);
+                                        // br_on_cast 0 (ref null any) (ref $T)
+                                        rep.push(0xfb);
+                                        rep.push(0x18); // br_on_cast
+                                        rep.push(0x01); // flags: rt1 nullable, rt2 non-null
+                                        rep.push(0x00); // label 0
+                                        rep.push(0x6e); // heaptype: any
+                                        encode_sleb128_i32(tidx as i32, &mut rep);
+                                        // drop
+                                        rep.push(0x1a);
+                                        // <err_ops>
+                                        if i + 4 < ei {
+                                            rep.extend_from_slice(&body[ops[i + 4].0..ops[ei].0]);
+                                        }
+                                        // unreachable; end
+                                        rep.push(0x00);
+                                        rep.push(0x0b);
+
+                                        patches.push((s, ops[ei + 2].1, rep));
+                                        tos_type = Some((tidx, true));
+                                        tos_func = None;
+                                        i = ei + 3;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Pattern 3: struct.new $T; ref.cast (ref $T) or (ref null $T) -> struct.new $T
@@ -102,45 +448,74 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                 if let Operator::RefCastNonNull { hty } | Operator::RefCastNullable { hty } = ops[i + 1].2 {
                     if matches!(hty, wasmparser::HeapType::Concrete(idx) if idx.as_module_index() == Some(*struct_type_index)) {
                         patches.push((ops[i + 1].0, ops[i + 1].1, Vec::new()));
-                        tos_type = Some(*struct_type_index);
+                        tos_type = Some((*struct_type_index, true));
+                        tos_func = None;
                         i += 2;
                         continue;
                     }
                 }
             }
-            tos_type = Some(*struct_type_index);
+            tos_type = Some((*struct_type_index, true));
+            tos_func = None;
             i += 1;
             continue;
         }
 
-        // Pattern 4: redundant ref.cast $T when TOS is already known to be (ref $T)
-        // (e.g. from local.get of a local previously cast or constructed as $T)
-        if let Operator::RefCastNonNull { hty } | Operator::RefCastNullable { hty } = op {
+        // Pattern 7: redundant ref.test $T when TOS is already known non-null (ref $T)
+        if let Operator::RefTestNonNull { hty } | Operator::RefTestNullable { hty } = op {
             if let wasmparser::HeapType::Concrete(idx) = hty {
                 if let Some(tidx) = idx.as_module_index() {
-                    if tos_type == Some(tidx) {
+                    if tos_type == Some((tidx, true)) {
+                        // drop; i32.const 1
+                        patches.push((s, e, vec![0x1a, 0x41, 0x01]));
+                        tos_type = None;
+                        tos_func = None;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Pattern 4: redundant ref.cast $T when TOS is already known to be (ref $T)
+        if let Operator::RefCastNonNull { hty } | Operator::RefCastNullable { hty } = op {
+            let is_non_null = matches!(op, Operator::RefCastNonNull { .. });
+            if let wasmparser::HeapType::Concrete(idx) = hty {
+                if let Some(tidx) = idx.as_module_index() {
+                    let redundant = if is_non_null {
+                        tos_type == Some((tidx, true))
+                    } else {
+                        matches!(tos_type, Some((t, _)) if t == tidx)
+                    };
+                    if redundant {
                         patches.push((s, e, Vec::new()));
+                        tos_func = None;
                         i += 1;
                         continue;
                     }
                     if i + 1 < ops.len() {
                         if let Operator::RefCastNonNull { hty: hty2 } | Operator::RefCastNullable { hty: hty2 } = ops[i + 1].2 {
-                            if matches!(hty2, wasmparser::HeapType::Concrete(idx2) if idx2.as_module_index() == Some(tidx)) {
+                            let next_non_null = matches!(ops[i + 1].2, Operator::RefCastNonNull { .. });
+                            if (!next_non_null || is_non_null)
+                                && matches!(hty2, wasmparser::HeapType::Concrete(idx2) if idx2.as_module_index() == Some(tidx))
+                            {
                                 patches.push((ops[i + 1].0, ops[i + 1].1, Vec::new()));
-                                tos_type = Some(tidx);
+                                tos_type = Some((tidx, is_non_null));
+                                tos_func = None;
                                 i += 2;
                                 continue;
                             }
                         }
                     }
-                    tos_type = Some(tidx);
+                    tos_type = Some((tidx, is_non_null));
+                    tos_func = None;
                     i += 1;
                     continue;
                 }
             }
         }
 
-        // Track local.set / local.tee of a known concrete struct type
+        // Track local.set / local.tee of a known concrete struct type or funcref
         match op {
             Operator::LocalSet { local_index } => {
                 if let Some(t) = tos_type {
@@ -148,7 +523,14 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                 } else {
                     known_ref_type.remove(local_index);
                 }
+                if let Some(f) = tos_func {
+                    known_func_local.insert(*local_index, f);
+                } else {
+                    known_func_local.remove(local_index);
+                }
+                known_closure_fn.remove(local_index);
                 tos_type = None;
+                tos_func = None;
             }
             Operator::LocalTee { local_index } => {
                 if let Some(t) = tos_type {
@@ -156,12 +538,20 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                 } else {
                     known_ref_type.remove(local_index);
                 }
+                if let Some(f) = tos_func {
+                    known_func_local.insert(*local_index, f);
+                } else {
+                    known_func_local.remove(local_index);
+                }
+                known_closure_fn.remove(local_index);
             }
             Operator::LocalGet { local_index } => {
                 tos_type = known_ref_type.get(local_index).copied();
+                tos_func = known_func_local.get(local_index).copied();
             }
             _ => {
                 tos_type = None;
+                tos_func = None;
             }
         }
 
@@ -194,4 +584,157 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
             bytes_saved,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmparser::{Validator, WasmFeatures};
+
+    fn validate_gc(wasm: &[u8]) {
+        let mut features = WasmFeatures::default();
+        features.set(WasmFeatures::GC, true);
+        features.set(WasmFeatures::TAIL_CALL, true);
+        features.set(WasmFeatures::FUNCTION_REFERENCES, true);
+        let mut v = Validator::new_with_features(features);
+        v.validate_all(wasm).expect("rewritten WasmGC module must validate");
+    }
+
+    fn section(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![id];
+        encode_uleb128(payload.len() as u32, &mut out);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_gc_module(types: &[Vec<u8>], func_type_idxs: &[u32], bodies: &[Vec<u8>]) -> Vec<u8> {
+        let mut m = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // Type section
+        let mut ts = Vec::new();
+        encode_uleb128(types.len() as u32, &mut ts);
+        for t in types {
+            ts.extend_from_slice(t);
+        }
+        m.extend_from_slice(&section(1, &ts));
+        // Function section
+        let mut fs = Vec::new();
+        encode_uleb128(func_type_idxs.len() as u32, &mut fs);
+        for &ti in func_type_idxs {
+            encode_uleb128(ti, &mut fs);
+        }
+        m.extend_from_slice(&section(3, &fs));
+        // Declarative element section for ref.func 0
+        let mut es = Vec::new();
+        encode_uleb128(1, &mut es);
+        es.push(0x03); // declarative
+        es.push(0x00); // elemkind funcref
+        encode_uleb128(1, &mut es);
+        encode_uleb128(0, &mut es); // func 0
+        m.extend_from_slice(&section(9, &es));
+        // Code section
+        let mut cs = Vec::new();
+        encode_uleb128(bodies.len() as u32, &mut cs);
+        for b in bodies {
+            encode_uleb128(b.len() as u32, &mut cs);
+            cs.extend_from_slice(b);
+        }
+        m.extend_from_slice(&section(10, &cs));
+        m
+    }
+
+    #[test]
+    fn immediate_closure_beta_reduction_validates() {
+        // type 0: (func (param i32 i32) (result i32))  -- $Fn1
+        let t_fn1 = vec![0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f];
+        // type 1: (struct (field (ref null 0)) (field i32)) -- $Closure
+        let t_clos = vec![0x5f, 0x02, 0x63, 0x00, 0x00, 0x7f, 0x00];
+        // type 2: (func (param i32) (result i32)) -- caller
+        let t_caller = vec![0x60, 0x01, 0x7f, 0x01, 0x7f];
+
+        // func 0: (local.get 0) + (local.get 1)
+        let f0 = vec![0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b];
+        // func 1: local 1 is (ref null 1) ($Closure)
+        // ref.func 0; i32.const 10; struct.new 1; local.tee 1; struct.get 1 1;
+        // local.get 0; local.get 1; struct.get 1 0; call_ref 0; end
+        let f1 = vec![
+            0x01, 0x01, 0x63, 0x01, // 1 local of (ref null 1)
+            0xd2, 0x00, // ref.func 0
+            0x41, 0x0a, // i32.const 10
+            0xfb, 0x00, 0x01, // struct.new 1
+            0x22, 0x01, // local.tee 1
+            0xfb, 0x02, 0x01, 0x01, // struct.get 1 1
+            0x20, 0x00, // local.get 0
+            0x20, 0x01, // local.get 1
+            0xfb, 0x02, 0x01, 0x00, // struct.get 1 0
+            0x14, 0x00, // call_ref 0
+            0x0b, // end
+        ];
+
+        let orig = build_gc_module(&[t_fn1.clone(), t_clos.clone(), t_caller.clone()], &[0, 2], &[f0.clone(), f1.clone()]);
+        validate_gc(&orig);
+
+        let (opt_f1, stats) = optimize_wasmgc_body(&f1).unwrap();
+        assert_eq!(stats.rewrites, 1, "expected immediate closure beta-reduction");
+        assert!(stats.bytes_saved > 0);
+        // Should contain direct `call 0` (0x10 0x00) and no `struct.new` or `call_ref`
+        assert!(opt_f1.windows(2).any(|w| w == [0x10, 0x00]));
+        assert!(!opt_f1.windows(2).any(|w| w == [0xfb, 0x00]));
+
+        let opt_mod = build_gc_module(&[t_fn1, t_clos, t_caller], &[0, 2], &[f0, opt_f1]);
+        validate_gc(&opt_mod);
+    }
+
+    #[test]
+    fn redundant_ref_test_eliminated_and_validates() {
+        // type 0: (struct (field i32))
+        let t_s = vec![0x5f, 0x01, 0x7f, 0x00];
+        // type 1: (func (result i32))
+        let t_f = vec![0x60, 0x00, 0x01, 0x7f];
+        // func 0: i32.const 7; struct.new 0; ref.test (ref 0); end
+        let f0 = vec![
+            0x00,
+            0x41, 0x07, // i32.const 7
+            0xfb, 0x00, 0x00, // struct.new 0
+            0xfb, 0x14, 0x00, // ref.test (ref 0)
+            0x0b,
+        ];
+        let orig = build_gc_module(&[t_s.clone(), t_f.clone()], &[1], &[f0.clone()]);
+        validate_gc(&orig);
+
+        let (opt_f0, stats) = optimize_wasmgc_body(&f0).unwrap();
+        assert_eq!(stats.rewrites, 1);
+        let opt_mod = build_gc_module(&[t_s, t_f], &[1], &[opt_f0]);
+        validate_gc(&opt_mod);
+    }
+
+    #[test]
+    fn br_on_cast_fusion_validates() {
+        // type 0: (struct (field i32))
+        let t_s = vec![0x5f, 0x01, 0x7f, 0x00];
+        // type 1: (func (param eqref) (result i32))
+        let t_f = vec![0x60, 0x01, 0x6d, 0x01, 0x7f];
+        // func 0: local.get 0; ref.test (ref 0); i32.eqz; if; unreachable; end;
+        //         local.get 0; ref.cast (ref 0); struct.get 0 0; end
+        let f0 = vec![
+            0x00,
+            0x20, 0x00, // local.get 0
+            0xfb, 0x14, 0x00, // ref.test (ref 0)
+            0x45, // i32.eqz
+            0x04, 0x40, // if
+            0x00, // unreachable
+            0x0b, // end
+            0x20, 0x00, // local.get 0
+            0xfb, 0x16, 0x00, // ref.cast (ref 0)
+            0xfb, 0x02, 0x00, 0x00, // struct.get 0 0
+            0x0b,
+        ];
+        let orig = build_gc_module(&[t_s.clone(), t_f.clone()], &[1], &[f0.clone()]);
+        validate_gc(&orig);
+
+        let (opt_f0, stats) = optimize_wasmgc_body(&f0).unwrap();
+        assert_eq!(stats.rewrites, 1, "expected br_on_cast fusion");
+        assert!(opt_f0.windows(2).any(|w| w == [0xfb, 0x18]));
+        let opt_mod = build_gc_module(&[t_s, t_f], &[1], &[opt_f0]);
+        validate_gc(&opt_mod);
+    }
 }

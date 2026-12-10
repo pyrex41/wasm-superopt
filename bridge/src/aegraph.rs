@@ -43,6 +43,9 @@ pub enum ENode {
     StructNew(u32, Vec<EId>),
     StructGet(u32, u32, EId),
     RefCast(u32, EId),
+    RefTest { val: EId, ty: u32 },
+    RefEq(EId, EId),
+    ArrayGet { arr: EId, idx: EId, ty: u32 },
 }
 
 impl ENode {
@@ -67,6 +70,13 @@ impl ENode {
             }
             ENode::StructGet(ty, field, x) => ENode::StructGet(*ty, *field, f(*x)),
             ENode::RefCast(ty, x) => ENode::RefCast(*ty, f(*x)),
+            ENode::RefTest { val, ty } => ENode::RefTest { val: f(*val), ty: *ty },
+            ENode::RefEq(a, b) => ENode::RefEq(f(*a), f(*b)),
+            ENode::ArrayGet { arr, idx, ty } => ENode::ArrayGet {
+                arr: f(*arr),
+                idx: f(*idx),
+                ty: *ty,
+            },
         }
     }
 
@@ -82,14 +92,20 @@ impl ENode {
             | ENode::ShrU(a, b)
             | ENode::And(a, b)
             | ENode::Or(a, b)
-            | ENode::Xor(a, b) => {
+            | ENode::Xor(a, b)
+            | ENode::RefEq(a, b) => {
                 f(*a);
                 f(*b);
+            }
+            ENode::ArrayGet { arr, idx, .. } => {
+                f(*arr);
+                f(*idx);
             }
             ENode::RefI31(x)
             | ENode::I31GetS(x)
             | ENode::StructGet(_, _, x)
-            | ENode::RefCast(_, x) => f(*x),
+            | ENode::RefCast(_, x)
+            | ENode::RefTest { val: x, .. } => f(*x),
             ENode::StructNew(_, args) => {
                 for &a in args {
                     f(a);
@@ -162,9 +178,9 @@ pub fn node_cost(node: &ENode) -> u64 {
         | ENode::And(..)
         | ENode::Or(..)
         | ENode::Xor(..) => 1,
-        ENode::RefI31(_) | ENode::I31GetS(_) => 1,
-        ENode::StructGet(..) => 2,
-        ENode::Mul(..) => 3,
+        ENode::RefI31(_) | ENode::I31GetS(_) | ENode::RefEq(..) => 1,
+        ENode::StructGet(..) | ENode::RefTest { .. } => 2,
+        ENode::Mul(..) | ENode::ArrayGet { .. } => 3,
         ENode::RefCast(..) => 4,
         ENode::StructNew(..) => 15,
     }
@@ -189,6 +205,9 @@ pub enum Expr {
     StructNew(u32, Vec<Expr>),
     StructGet(u32, u32, Box<Expr>),
     RefCast(u32, Box<Expr>),
+    RefTest { val: Box<Expr>, ty: u32 },
+    RefEq(Box<Expr>, Box<Expr>),
+    ArrayGet { arr: Box<Expr>, idx: Box<Expr>, ty: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -197,13 +216,30 @@ struct EClass {
     fact: Fact,
 }
 
-/// Acyclic e-graph with union-find canonicalization, per-e-class lattice
-/// [`Fact`]s, and V8-calibrated cost extraction.
+#[derive(Clone, Debug, Default)]
+struct ScopeFrame {
+    /// Previous `Fact` for any `EId` refined in this scope (first change recorded).
+    saved_facts: HashMap<EId, Fact>,
+    /// Immutable `struct.get` cache keys added in this scope: `(ty, field, canonical_val)`.
+    added_struct_gets: Vec<(u32, u32, EId)>,
+    /// Snapshot of `array_gets` cache before entering this scope.
+    saved_array_gets: HashMap<(u32, EId, EId), EId>,
+}
+
+/// Acyclic e-graph with union-find canonicalization, dominator-scoped lattice
+/// [`Fact`]s, immutable `struct.get` CSE, alias-aware `array.get` forwarding,
+/// and V8-calibrated cost extraction.
 #[derive(Clone, Debug, Default)]
 pub struct AEGraph {
     parent: Vec<EId>,
     classes: Vec<EClass>,
     hashcons: HashMap<ENode, EId>,
+    /// Dominator-scoped cache for immutable `struct.get`: `(ty, field, canonical_val) -> EId`.
+    immutable_struct_gets: HashMap<(u32, u32, EId), EId>,
+    /// Straight-line cache for `array.get`: `(ty, canonical_arr, canonical_idx) -> EId`.
+    array_gets: HashMap<(u32, EId, EId), EId>,
+    /// Stack of dominator scopes for `If`/`Block`/`Loop`/`End`.
+    scope_stack: Vec<ScopeFrame>,
 }
 
 impl AEGraph {
@@ -241,11 +277,112 @@ impl AEGraph {
         &self.classes[root.0 as usize].fact
     }
 
+    /// Push a new dominator scope (e.g. on entering `If`, `Block`, or `Loop`).
+    /// Fact refinements and immutable `struct.get` CSE entries added inside
+    /// this scope are reverted when [`pop_scope`](Self::pop_scope) is called.
+    pub fn push_scope(&mut self) {
+        self.scope_stack.push(ScopeFrame {
+            saved_facts: HashMap::new(),
+            added_struct_gets: Vec::new(),
+            saved_array_gets: self.array_gets.clone(),
+        });
+    }
+
+    /// Pop the current dominator scope (e.g. on `Else` or `End`), restoring
+    /// lattice facts and scoped CSE entries so inner-branch facts never leak out.
+    pub fn pop_scope(&mut self) {
+        if let Some(frame) = self.scope_stack.pop() {
+            for (eid, old_fact) in frame.saved_facts {
+                let root = self.find(eid);
+                self.classes[root.0 as usize].fact = old_fact;
+            }
+            for key in frame.added_struct_gets {
+                self.immutable_struct_gets.remove(&key);
+            }
+            self.array_gets = frame.saved_array_gets;
+        }
+    }
+
     /// Refine (meet) the lattice [`Fact`] of `id`'s e-class with `extra`.
+    /// When inside a pushed scope, the previous fact is saved for rollback on
+    /// [`pop_scope`](Self::pop_scope).
     pub fn refine_fact(&mut self, id: EId, extra: Fact) {
         let root = self.find(id);
+        if let Some(frame) = self.scope_stack.last_mut() {
+            frame
+                .saved_facts
+                .entry(root)
+                .or_insert_with(|| self.classes[root.0 as usize].fact.clone());
+        }
         let merged = self.classes[root.0 as usize].fact.meet(&extra);
         self.classes[root.0 as usize].fact = merged;
+    }
+
+    /// If `cond` represents `RefTest { val, ty }`, refine `val`'s lattice fact
+    /// in the current scope to have `heap_type = Some(ty)` and `non_null`.
+    pub fn refine_from_ref_test(&mut self, cond: EId, non_null: bool) {
+        let root = self.find(cond);
+        let target = self.classes[root.0 as usize].nodes.iter().find_map(|n| {
+            if let ENode::RefTest { val, ty } = *n {
+                Some((val, ty))
+            } else {
+                None
+            }
+        });
+        if let Some((val, ty)) = target {
+            self.refine_fact(
+                val,
+                Fact {
+                    range: None,
+                    heap_type: Some(ty),
+                    non_null,
+                },
+            );
+        }
+    }
+
+    /// Insert an immutable `struct.get` with dominator-scoped CSE and
+    /// `StructNew -> StructGet` forwarding.
+    pub fn add_immutable_struct_get(&mut self, ty: u32, field: u32, val: EId) -> EId {
+        let val = self.find(val);
+        let key = (ty, field, val);
+        if let Some(&existing) = self.immutable_struct_gets.get(&key) {
+            return self.find(existing);
+        }
+        let id = self.add(ENode::StructGet(ty, field, val));
+        self.immutable_struct_gets.insert(key, id);
+        if let Some(frame) = self.scope_stack.last_mut() {
+            frame.added_struct_gets.push(key);
+        }
+        id
+    }
+
+    /// Insert an `array.get` with straight-line alias-aware forwarding.
+    /// Does not permanently hash-cons into `self.hashcons` so that
+    /// [`invalidate_arrays`](Self::invalidate_arrays) cleanly invalidates it.
+    pub fn add_array_get(&mut self, ty: u32, arr: EId, idx: EId) -> EId {
+        let arr = self.find(arr);
+        let idx = self.find(idx);
+        let key = (ty, arr, idx);
+        if let Some(&existing) = self.array_gets.get(&key) {
+            return self.find(existing);
+        }
+        let canon = ENode::ArrayGet { arr, idx, ty };
+        let fact = self.analyze_node(&canon);
+        let id = EId(self.classes.len() as u32);
+        self.parent.push(id);
+        self.classes.push(EClass {
+            nodes: vec![canon],
+            fact,
+        });
+        self.array_gets.insert(key, id);
+        id
+    }
+
+    /// Invalidate all cached `array.get` entries (e.g. on `array.set`, `call`,
+    /// `call_indirect`, `call_ref`, `return_call`, `return_call_ref`).
+    pub fn invalidate_arrays(&mut self) {
+        self.array_gets.clear();
     }
 
     /// Return all e-nodes currently stored in `id`'s canonical e-class.
@@ -502,6 +639,12 @@ impl AEGraph {
                 heap_type: Some(*ty),
                 non_null: self.fact(*x).non_null,
             },
+            ENode::RefTest { .. } | ENode::RefEq(_, _) => Fact {
+                range: Some((0, 1)),
+                heap_type: None,
+                non_null: false,
+            },
+            ENode::ArrayGet { .. } => Fact::top(),
         }
     }
 
@@ -674,7 +817,25 @@ impl AEGraph {
                 }
             }
 
-            ENode::Const(_) | ENode::Param(_) | ENode::StructNew(_, _) => {}
+            // `RefTest { val, ty } -> 1` when `val` is already known non-null `ty`.
+            ENode::RefTest { val, ty } => {
+                let f = self.fact(val);
+                if f.heap_type == Some(ty) && f.non_null {
+                    return Some(self.add(ENode::Const(1)));
+                }
+            }
+
+            // `RefEq(a, a) -> 1`
+            ENode::RefEq(a, b) => {
+                if a == b {
+                    return Some(self.add(ENode::Const(1)));
+                }
+            }
+
+            ENode::Const(_)
+            | ENode::Param(_)
+            | ENode::StructNew(_, _)
+            | ENode::ArrayGet { .. } => {}
         }
         None
     }
@@ -804,8 +965,490 @@ impl AEGraph {
                 Expr::StructGet(*ty, *field, Box::new(self.build_expr(*x, memo)))
             }
             ENode::RefCast(ty, x) => Expr::RefCast(*ty, Box::new(self.build_expr(*x, memo))),
+            ENode::RefTest { val, ty } => Expr::RefTest {
+                val: Box::new(self.build_expr(*val, memo)),
+                ty: *ty,
+            },
+            ENode::RefEq(a, b) => Expr::RefEq(
+                Box::new(self.build_expr(*a, memo)),
+                Box::new(self.build_expr(*b, memo)),
+            ),
+            ENode::ArrayGet { arr, idx, ty } => Expr::ArrayGet {
+                arr: Box::new(self.build_expr(*arr, memo)),
+                idx: Box::new(self.build_expr(*idx, memo)),
+                ty: *ty,
+            },
         }
     }
+}
+
+/// WasmGC type metadata extracted from a module's Type section.
+#[derive(Clone, Debug, Default)]
+pub struct GcTypeInfo {
+    /// `struct_type_index -> Vec<bool>` where `true` means the field is immutable.
+    pub struct_field_immutable: HashMap<u32, Vec<bool>>,
+    /// `struct_type_index -> field count`.
+    pub struct_arity: HashMap<u32, usize>,
+}
+
+impl GcTypeInfo {
+    /// Returns `true` if `(struct_type_index, field_index)` is known to be an
+    /// immutable struct field.
+    pub fn is_field_immutable(&self, struct_type_index: u32, field_index: u32) -> bool {
+        self.struct_field_immutable
+            .get(&struct_type_index)
+            .and_then(|fields| fields.get(field_index as usize))
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+/// Statistics from the flow-sensitive WasmGC `AEGraph` bytecode pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AegraphGcStats {
+    pub rewrites: usize,
+    pub bytes_saved: usize,
+    pub struct_get_cse: usize,
+    pub array_get_forwarded: usize,
+    pub i31_roundtrips: usize,
+    pub ref_casts_eliminated: usize,
+}
+
+fn encode_u32_leb(mut val: u32, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn encode_local_get(local_idx: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6);
+    out.push(0x20); // local.get
+    encode_u32_leb(local_idx, &mut out);
+    out
+}
+
+fn find_local_holding(g: &mut AEGraph, locals: &HashMap<u32, EId>, target: EId) -> Option<u32> {
+    let target = g.find(target);
+    let mut best: Option<u32> = None;
+    for (&loc, &eid) in locals {
+        if g.find(eid) == target {
+            best = Some(best.map_or(loc, |b| b.min(loc)));
+        }
+    }
+    best
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CtrlKind {
+    Block,
+    Loop,
+    If,
+}
+
+struct CtrlFrame {
+    kind: CtrlKind,
+    entry_locals: HashMap<u32, EId>,
+    modified_locals: HashSet<u32>,
+    mutated_arrays: bool,
+}
+
+/// Run the flow-sensitive, dominator-scoped WasmGC `AEGraph` optimization pass
+/// on a single function body (including local declarations).
+///
+/// Performs:
+/// - Dominator-scoped `ref.test $T` fact propagation into `If` `then` branches
+/// - Immutable `struct.get` CSE and `struct.new -> struct.get` forwarding
+/// - Alias-aware `array.get` forwarding with invalidation on `array.set` and calls
+/// - Interval-guarded `ref.i31; i31.get_s` round-trip cancellation
+pub fn optimize_wasmgc_aegraph_body(
+    body: &[u8],
+    gc_types: &GcTypeInfo,
+) -> Result<(Vec<u8>, AegraphGcStats), String> {
+    use wasmparser::{BinaryReader, FunctionBody, HeapType, Operator};
+
+    let fb = FunctionBody::new(BinaryReader::new(body, 0));
+    let mut r = fb.get_operators_reader().map_err(|e| e.to_string())?;
+    let code_start = r.original_position();
+
+    let mut ops: Vec<(usize, usize, Operator<'_>)> = Vec::new();
+    while !r.eof() {
+        let s = r.original_position();
+        let op = r.read().map_err(|e| e.to_string())?;
+        let e = r.original_position();
+        ops.push((s, e, op));
+    }
+
+    let mut g = AEGraph::new();
+    let mut stack: Vec<Option<EId>> = Vec::new();
+    let mut locals: HashMap<u32, EId> = HashMap::new();
+    let mut static_struct_type: HashMap<EId, u32> = HashMap::new();
+    let mut ctrl_stack: Vec<CtrlFrame> = Vec::new();
+
+    // Patches as (byte_start, byte_end, replacement_bytes).
+    let mut patches: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut last_patched_end: usize = 0;
+    let mut stats = AegraphGcStats::default();
+
+    for i in 0..ops.len() {
+        let (s, e, ref op) = ops[i];
+        match op {
+            Operator::Block { .. } => {
+                g.push_scope();
+                ctrl_stack.push(CtrlFrame {
+                    kind: CtrlKind::Block,
+                    entry_locals: locals.clone(),
+                    modified_locals: HashSet::new(),
+                    mutated_arrays: false,
+                });
+            }
+            Operator::Loop { .. } => {
+                g.push_scope();
+                g.invalidate_arrays();
+                ctrl_stack.push(CtrlFrame {
+                    kind: CtrlKind::Loop,
+                    entry_locals: locals.clone(),
+                    modified_locals: HashSet::new(),
+                    mutated_arrays: true,
+                });
+                locals.clear();
+            }
+            Operator::If { .. } => {
+                let cond = stack.pop().flatten();
+                g.push_scope();
+                if let Some(c) = cond {
+                    g.refine_from_ref_test(c, true);
+                }
+                ctrl_stack.push(CtrlFrame {
+                    kind: CtrlKind::If,
+                    entry_locals: locals.clone(),
+                    modified_locals: HashSet::new(),
+                    mutated_arrays: false,
+                });
+            }
+            Operator::Else => {
+                g.pop_scope();
+                g.push_scope();
+                if let Some(frame) = ctrl_stack.last() {
+                    locals = frame.entry_locals.clone();
+                }
+                g.invalidate_arrays();
+            }
+            Operator::End => {
+                g.pop_scope();
+                if let Some(frame) = ctrl_stack.pop() {
+                    locals = frame.entry_locals;
+                    for loc in &frame.modified_locals {
+                        locals.remove(loc);
+                    }
+                    if let Some(parent) = ctrl_stack.last_mut() {
+                        parent.modified_locals.extend(frame.modified_locals);
+                        if frame.mutated_arrays {
+                            parent.mutated_arrays = true;
+                        }
+                    }
+                    if frame.mutated_arrays || frame.kind == CtrlKind::Loop {
+                        g.invalidate_arrays();
+                    }
+                }
+            }
+            Operator::Br { .. }
+            | Operator::BrIf { .. }
+            | Operator::BrTable { .. }
+            | Operator::Return
+            | Operator::Throw { .. }
+            | Operator::Unreachable => {
+                stack.clear();
+            }
+            Operator::I32Const { value } => {
+                let id = g.add(ENode::Const(*value as i64));
+                stack.push(Some(id));
+            }
+            Operator::I64Const { value } => {
+                let id = g.add(ENode::Const(*value));
+                stack.push(Some(id));
+            }
+            Operator::LocalGet { local_index } => {
+                let id = *locals
+                    .entry(*local_index)
+                    .or_insert_with(|| g.add(ENode::Param(*local_index)));
+                stack.push(Some(id));
+            }
+            Operator::LocalSet { local_index } => {
+                let val = stack.pop().flatten();
+                if let Some(v) = val {
+                    locals.insert(*local_index, v);
+                } else {
+                    locals.remove(local_index);
+                }
+                if let Some(frame) = ctrl_stack.last_mut() {
+                    frame.modified_locals.insert(*local_index);
+                }
+            }
+            Operator::LocalTee { local_index } => {
+                let val = stack.last().copied().flatten();
+                if let Some(v) = val {
+                    locals.insert(*local_index, v);
+                } else {
+                    locals.remove(local_index);
+                }
+                if let Some(frame) = ctrl_stack.last_mut() {
+                    frame.modified_locals.insert(*local_index);
+                }
+            }
+            Operator::Drop => {
+                stack.pop();
+            }
+            Operator::I32Add | Operator::I64Add => {
+                let b = stack.pop().flatten();
+                let a = stack.pop().flatten();
+                stack.push(a.zip(b).map(|(a, b)| g.add(ENode::Add(a, b))));
+            }
+            Operator::I32Sub | Operator::I64Sub => {
+                let b = stack.pop().flatten();
+                let a = stack.pop().flatten();
+                stack.push(a.zip(b).map(|(a, b)| g.add(ENode::Sub(a, b))));
+            }
+            Operator::I32Mul | Operator::I64Mul => {
+                let b = stack.pop().flatten();
+                let a = stack.pop().flatten();
+                stack.push(a.zip(b).map(|(a, b)| g.add(ENode::Mul(a, b))));
+            }
+            Operator::I32And | Operator::I64And => {
+                let b = stack.pop().flatten();
+                let a = stack.pop().flatten();
+                stack.push(a.zip(b).map(|(a, b)| g.add(ENode::And(a, b))));
+            }
+            Operator::I32Or | Operator::I64Or => {
+                let b = stack.pop().flatten();
+                let a = stack.pop().flatten();
+                stack.push(a.zip(b).map(|(a, b)| g.add(ENode::Or(a, b))));
+            }
+            Operator::I32Xor | Operator::I64Xor => {
+                let b = stack.pop().flatten();
+                let a = stack.pop().flatten();
+                stack.push(a.zip(b).map(|(a, b)| g.add(ENode::Xor(a, b))));
+            }
+            Operator::I32Shl | Operator::I64Shl => {
+                let b = stack.pop().flatten();
+                let a = stack.pop().flatten();
+                stack.push(a.zip(b).map(|(a, b)| g.add(ENode::Shl(a, b))));
+            }
+            Operator::I32ShrS | Operator::I64ShrS => {
+                let b = stack.pop().flatten();
+                let a = stack.pop().flatten();
+                stack.push(a.zip(b).map(|(a, b)| g.add(ENode::ShrS(a, b))));
+            }
+            Operator::I32ShrU | Operator::I64ShrU => {
+                let b = stack.pop().flatten();
+                let a = stack.pop().flatten();
+                stack.push(a.zip(b).map(|(a, b)| g.add(ENode::ShrU(a, b))));
+            }
+            Operator::RefI31 => {
+                let v = stack.pop().flatten();
+                stack.push(v.map(|v| g.add(ENode::RefI31(v))));
+            }
+            Operator::I31GetS => {
+                let r = stack.pop().flatten();
+                if let Some(r_id) = r {
+                    // Check for `ref.i31; i31.get_s` round-trip cancellation when input fits in i31.
+                    if i >= 1
+                        && matches!(ops[i - 1].2, Operator::RefI31)
+                        && ops[i - 1].0 >= last_patched_end
+                    {
+                        let r_root = g.find(r_id);
+                        let inner = g.classes[r_root.0 as usize].nodes.iter().find_map(|n| {
+                            if let ENode::RefI31(x) = *n {
+                                Some(x)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(x) = inner {
+                            if g.fact(x).fits_i31() {
+                                patches.push((ops[i - 1].0, e, Vec::new()));
+                                last_patched_end = e;
+                                stats.i31_roundtrips += 1;
+                                stats.rewrites += 1;
+                                stack.push(Some(g.find(x)));
+                                continue;
+                            }
+                        }
+                    }
+                    let id = g.add(ENode::I31GetS(r_id));
+                    stack.push(Some(id));
+                } else {
+                    stack.push(None);
+                }
+            }
+            Operator::StructNew { struct_type_index } => {
+                let arity = gc_types
+                    .struct_arity
+                    .get(struct_type_index)
+                    .copied()
+                    .unwrap_or(0);
+                let mut args = Vec::with_capacity(arity);
+                let mut all_known =
+                    arity > 0 || gc_types.struct_arity.contains_key(struct_type_index);
+                for _ in 0..arity {
+                    match stack.pop().flatten() {
+                        Some(a) => args.push(a),
+                        None => all_known = false,
+                    }
+                }
+                args.reverse();
+                if all_known {
+                    let id = g.add(ENode::StructNew(*struct_type_index, args));
+                    static_struct_type.insert(g.find(id), *struct_type_index);
+                    stack.push(Some(id));
+                } else {
+                    stack.push(None);
+                }
+            }
+            Operator::StructGet {
+                struct_type_index,
+                field_index,
+            } => {
+                let val = stack.pop().flatten();
+                if let Some(v) = val {
+                    let is_imm = gc_types.is_field_immutable(*struct_type_index, *field_index);
+                    let res = if is_imm {
+                        g.add_immutable_struct_get(*struct_type_index, *field_index, v)
+                    } else {
+                        g.add(ENode::StructGet(*struct_type_index, *field_index, v))
+                    };
+                    if is_imm
+                        && i >= 1
+                        && matches!(ops[i - 1].2, Operator::LocalGet { .. })
+                        && ops[i - 1].0 >= last_patched_end
+                    {
+                        if let Some(cached_loc) = find_local_holding(&mut g, &locals, res) {
+                            let repl = encode_local_get(cached_loc);
+                            patches.push((ops[i - 1].0, e, repl));
+                            last_patched_end = e;
+                            stats.struct_get_cse += 1;
+                            stats.rewrites += 1;
+                        }
+                    }
+                    stack.push(Some(res));
+                } else {
+                    stack.push(None);
+                }
+            }
+            Operator::ArrayGet { array_type_index } => {
+                let idx = stack.pop().flatten();
+                let arr = stack.pop().flatten();
+                if let (Some(a), Some(ix)) = (arr, idx) {
+                    let res = g.add_array_get(*array_type_index, a, ix);
+                    if i >= 2
+                        && matches!(ops[i - 2].2, Operator::LocalGet { .. })
+                        && matches!(ops[i - 1].2, Operator::LocalGet { .. })
+                        && ops[i - 2].0 >= last_patched_end
+                    {
+                        if let Some(cached_loc) = find_local_holding(&mut g, &locals, res) {
+                            let repl = encode_local_get(cached_loc);
+                            patches.push((ops[i - 2].0, e, repl));
+                            last_patched_end = e;
+                            stats.array_get_forwarded += 1;
+                            stats.rewrites += 1;
+                        }
+                    }
+                    stack.push(Some(res));
+                } else {
+                    stack.push(None);
+                }
+            }
+            Operator::ArraySet { .. } => {
+                // Pops val, idx, arr
+                stack.pop();
+                stack.pop();
+                stack.pop();
+                g.invalidate_arrays();
+                for frame in &mut ctrl_stack {
+                    frame.mutated_arrays = true;
+                }
+            }
+            Operator::Call { .. }
+            | Operator::CallIndirect { .. }
+            | Operator::CallRef { .. }
+            | Operator::ReturnCall { .. }
+            | Operator::ReturnCallRef { .. } => {
+                g.invalidate_arrays();
+                for frame in &mut ctrl_stack {
+                    frame.mutated_arrays = true;
+                }
+                stack.clear();
+            }
+            Operator::RefTestNonNull { hty } | Operator::RefTestNullable { hty } => {
+                let val = stack.pop().flatten();
+                if let (Some(v), HeapType::Concrete(idx)) = (val, hty) {
+                    if let Some(ty) = idx.as_module_index() {
+                        let id = g.add(ENode::RefTest { val: v, ty });
+                        stack.push(Some(id));
+                        continue;
+                    }
+                }
+                stack.push(None);
+            }
+            Operator::RefEq => {
+                let b = stack.pop().flatten();
+                let a = stack.pop().flatten();
+                stack.push(a.zip(b).map(|(a, b)| g.add(ENode::RefEq(a, b))));
+            }
+            Operator::RefCastNonNull { hty } | Operator::RefCastNullable { hty } => {
+                let val = stack.pop().flatten();
+                if let (Some(v), HeapType::Concrete(idx)) = (val, hty) {
+                    if let Some(ty) = idx.as_module_index() {
+                        let v_root = g.find(v);
+                        let res = g.add(ENode::RefCast(ty, v_root));
+                        if res == v_root
+                            && static_struct_type.get(&v_root) == Some(&ty)
+                            && s >= last_patched_end
+                        {
+                            patches.push((s, e, Vec::new()));
+                            last_patched_end = e;
+                            stats.ref_casts_eliminated += 1;
+                            stats.rewrites += 1;
+                        }
+                        static_struct_type.insert(g.find(res), ty);
+                        stack.push(Some(res));
+                        continue;
+                    }
+                }
+                stack.push(None);
+            }
+            _ => {
+                // Unknown/unmodeled instruction: conservatively clear symbolic stack.
+                stack.clear();
+            }
+        }
+    }
+
+    if patches.is_empty() {
+        return Ok((body.to_vec(), stats));
+    }
+
+    let mut out = Vec::with_capacity(body.len());
+    out.extend_from_slice(&body[..code_start]);
+    let mut cursor = code_start;
+    for (ps, pe, repl) in patches {
+        if ps < cursor {
+            continue;
+        }
+        out.extend_from_slice(&body[cursor..ps]);
+        out.extend_from_slice(&repl);
+        cursor = pe;
+    }
+    out.extend_from_slice(&body[cursor..]);
+    stats.bytes_saved = body.len().saturating_sub(out.len());
+    Ok((out, stats))
 }
 
 #[cfg(test)]
@@ -997,5 +1640,226 @@ mod tests {
                 2
             )
         );
+    }
+
+    #[test]
+    fn ref_test_then_branch_ref_cast_elimination_and_scope_isolation() {
+        let mut g = AEGraph::new();
+        let x = g.add(ENode::Param(0));
+        let cond = g.add(ENode::RefTest { val: x, ty: 7 });
+        assert_eq!(g.fact(cond).range, Some((0, 1)));
+
+        // Before entering `then`, ref.cast 7 x is NOT eliminated.
+        let cast_before = g.add(ENode::RefCast(7, x));
+        assert_eq!(
+            g.extract(cast_before),
+            (Expr::RefCast(7, Box::new(Expr::Param(0))), 4)
+        );
+
+        // Enter `then` branch of `if (ref.test $7 x)`:
+        g.push_scope();
+        g.refine_from_ref_test(cond, true);
+        assert_eq!(g.fact(x).heap_type, Some(7));
+        assert!(g.fact(x).non_null);
+
+        // Inside `then`, `ref.cast $7 x` collapses to `x` (cost 0).
+        let cast_then = g.add(ENode::RefCast(7, x));
+        assert_eq!(g.find(cast_then), g.find(x));
+        assert_eq!(g.extract(cast_then), (Expr::Param(0), 0));
+
+        // Redundant `ref.test $7 x` inside `then` folds to `Const(1)`.
+        let test_again = g.add(ENode::RefTest { val: x, ty: 7 });
+        assert_eq!(g.extract(test_again), (Expr::Const(1), 0));
+
+        // Leave `then` branch: fact must NOT leak out!
+        g.pop_scope();
+        assert_eq!(g.fact(x).heap_type, None);
+        assert!(!g.fact(x).non_null);
+
+        // After `end`, `ref.cast $7 x` is NOT eliminated.
+        let cast_after = g.add(ENode::RefCast(7, x));
+        assert_ne!(g.find(cast_after), g.find(x));
+        assert_eq!(
+            g.extract(cast_after),
+            (Expr::RefCast(7, Box::new(Expr::Param(0))), 4)
+        );
+    }
+
+    #[test]
+    fn immutable_struct_get_cse_and_dominator_scoping() {
+        let mut g = AEGraph::new();
+        let cons = g.add(ENode::Param(0));
+
+        // Dominator-level immutable struct.get $Cons 0
+        let head1 = g.add_immutable_struct_get(2, 0, cons);
+        let head2 = g.add_immutable_struct_get(2, 0, cons);
+        assert_eq!(g.find(head1), g.find(head2));
+
+        // Inside a nested dominator scope, the outer immutable struct.get is still reused.
+        g.push_scope();
+        let head_inner = g.add_immutable_struct_get(2, 0, cons);
+        assert_eq!(g.find(head_inner), g.find(head1));
+
+        // Field 1 loaded inside the inner scope is CSE'd within the inner scope...
+        let tail1 = g.add_immutable_struct_get(2, 1, cons);
+        let tail2 = g.add_immutable_struct_get(2, 1, cons);
+        assert_eq!(g.find(tail1), g.find(tail2));
+        g.pop_scope();
+
+        // ...and removed from the scoped cache on pop_scope().
+        let cons_root = g.find(cons);
+        assert!(!g.immutable_struct_gets.contains_key(&(2, 1, cons_root)));
+        assert!(g.immutable_struct_gets.contains_key(&(2, 0, cons_root)));
+    }
+
+    #[test]
+    fn array_get_forwarding_and_invalidation() {
+        let mut g = AEGraph::new();
+        let arr = g.add(ENode::Param(0));
+        let idx = g.add(ENode::Param(1));
+
+        // Straight-line `array.get $Vec arr idx` forwards to the same EId.
+        let v1 = g.add_array_get(5, arr, idx);
+        let v2 = g.add_array_get(5, arr, idx);
+        assert_eq!(g.find(v1), g.find(v2));
+
+        // Invalidate on `array.set` or `call`: subsequent `array.get` gets a fresh EId.
+        g.invalidate_arrays();
+        let v3 = g.add_array_get(5, arr, idx);
+        assert_ne!(g.find(v1), g.find(v3));
+
+        // And `RefEq(a, a)` folds to `Const(1)`.
+        let eq_self = g.add(ENode::RefEq(arr, arr));
+        assert_eq!(g.extract(eq_self), (Expr::Const(1), 0));
+    }
+
+    #[test]
+    fn end_to_end_wasmgc_module_cse_array_forwarding_and_i31() {
+        use wasm_encoder::{
+            CodeSection, CompositeInnerType, CompositeType, FieldType, FuncType, Function,
+            FunctionSection, HeapType, Instruction, Module, RefType, StorageType, StructType,
+            SubType, TypeSection, ValType,
+        };
+
+        // Build a valid WasmGC module with:
+        // type 0: (struct (field i32) (field i32))  -- both fields immutable!
+        // type 1: (array (mut i32))                 -- mutable i32 array
+        // type 2: (func (param (ref 0) (ref 1) i32) (result i32))
+        // type 3: (func)                            -- helper for call invalidation
+        let mut types = TypeSection::new();
+        types.ty().subtype(&SubType {
+            is_final: true,
+            supertype_idx: None,
+            composite_type: CompositeType {
+                inner: CompositeInnerType::Struct(StructType {
+                    fields: Box::new([
+                        FieldType {
+                            element_type: StorageType::Val(ValType::I32),
+                            mutable: false,
+                        },
+                        FieldType {
+                            element_type: StorageType::Val(ValType::I32),
+                            mutable: false,
+                        },
+                    ]),
+                }),
+                shared: false,
+            },
+        });
+        types.ty().array(&StorageType::Val(ValType::I32), true);
+        let ref_struct = ValType::Ref(RefType {
+            nullable: false,
+            heap_type: HeapType::Concrete(0),
+        });
+        let ref_array = ValType::Ref(RefType {
+            nullable: false,
+            heap_type: HeapType::Concrete(1),
+        });
+        types.ty().func_type(&FuncType::new(
+            [ref_struct, ref_array, ValType::I32],
+            [ValType::I32],
+        ));
+        types.ty().func_type(&FuncType::new([], []));
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(2); // func 0
+        funcs.function(3); // func 1 (nop helper)
+
+        // func 0:
+        //   local 3: i32 (cached struct.get)
+        //   local 4: i32 (cached array.get)
+        //   1) Immutable struct.get 0 0 -> local.set 3; second struct.get 0 0 -> CSE to local.get 3
+        //   2) array.get 1 -> local.set 4; second array.get 1 -> forwarded to local.get 4
+        //   3) call 1 (invalidates array cache); third array.get 1 -> NOT forwarded
+        //   4) (local.get 2 & 0xFF) -> ref.i31 -> i31.get_s -> cancelled!
+        let mut f0 = Function::new([(2, ValType::I32)]);
+        // 1) struct.get CSE
+        f0.instruction(&Instruction::LocalGet(0));
+        f0.instruction(&Instruction::StructGet {
+            struct_type_index: 0,
+            field_index: 0,
+        });
+        f0.instruction(&Instruction::LocalSet(3));
+        f0.instruction(&Instruction::LocalGet(0));
+        f0.instruction(&Instruction::StructGet {
+            struct_type_index: 0,
+            field_index: 0,
+        });
+        // 2) array.get forwarding
+        f0.instruction(&Instruction::LocalGet(1));
+        f0.instruction(&Instruction::LocalGet(2));
+        f0.instruction(&Instruction::ArrayGet(1));
+        f0.instruction(&Instruction::LocalSet(4));
+        f0.instruction(&Instruction::LocalGet(1));
+        f0.instruction(&Instruction::LocalGet(2));
+        f0.instruction(&Instruction::ArrayGet(1));
+        f0.instruction(&Instruction::I32Add);
+        // 3) call invalidates array cache
+        f0.instruction(&Instruction::Call(1));
+        f0.instruction(&Instruction::LocalGet(1));
+        f0.instruction(&Instruction::LocalGet(2));
+        f0.instruction(&Instruction::ArrayGet(1));
+        f0.instruction(&Instruction::I32Add);
+        // 4) i31 round-trip with interval-guarded value
+        f0.instruction(&Instruction::LocalGet(2));
+        f0.instruction(&Instruction::I32Const(0xFF));
+        f0.instruction(&Instruction::I32And);
+        f0.instruction(&Instruction::RefI31);
+        f0.instruction(&Instruction::I31GetS);
+        f0.instruction(&Instruction::I32Add);
+        f0.instruction(&Instruction::End);
+
+        let mut f1 = Function::new([]);
+        f1.instruction(&Instruction::End);
+
+        let mut code = CodeSection::new();
+        code.function(&f0);
+        code.function(&f1);
+
+        let mut m = Module::new();
+        m.section(&types);
+        m.section(&funcs);
+        m.section(&code);
+        let wasm_bytes = m.finish();
+
+        // Validate input module first.
+        wasmparser::validate(&wasm_bytes).expect("test module must be valid WasmGC");
+
+        // Run through `module::optimize_module` (which validates output with `wasmparser::validate`).
+        let (opt_bytes, stats) =
+            crate::module::optimize_module(&wasm_bytes, &[]).expect("optimize_module failed");
+        wasmparser::validate(&opt_bytes).expect("optimized module must be valid WasmGC");
+        assert!(stats.functions_changed >= 1);
+        assert!(stats.windows_rewritten >= 3);
+        assert!(opt_bytes.len() < wasm_bytes.len());
+
+        // Also verify exact per-pattern counts via `optimize_wasmgc_aegraph_body`.
+        let info = crate::module::function_bodies(&wasm_bytes).unwrap();
+        let (_, ae_stats) =
+            optimize_wasmgc_aegraph_body(info.funcs[0].bytes, &info.gc_types).unwrap();
+        assert_eq!(ae_stats.struct_get_cse, 1);
+        assert_eq!(ae_stats.array_get_forwarded, 1);
+        assert_eq!(ae_stats.i31_roundtrips, 1);
+        assert_eq!(ae_stats.rewrites, 3);
     }
 }
