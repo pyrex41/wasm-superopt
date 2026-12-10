@@ -22,8 +22,69 @@
 //!
 //! Every rewritten module is still re-validated by `wasmparser::Validator`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wasmparser::{BinaryReader, FunctionBody, Operator};
+
+#[derive(Clone, Default)]
+struct ScopeFacts {
+    /// Known concrete struct type for locals: local_idx -> (type_idx, non_null)
+    ref_type: HashMap<u32, (u32, bool)>,
+    /// Known funcref for locals: local_idx -> func_idx
+    func_local: HashMap<u32, u32>,
+    /// Known closure struct field-0 funcref: local_idx -> (struct_type_idx, func_idx)
+    closure_fn: HashMap<u32, (u32, u32)>,
+}
+
+impl ScopeFacts {
+    fn clear(&mut self) {
+        self.ref_type.clear();
+        self.func_local.clear();
+        self.closure_fn.clear();
+    }
+
+    fn invalidate_local(&mut self, local_index: u32) {
+        self.ref_type.remove(&local_index);
+        self.func_local.remove(&local_index);
+        self.closure_fn.remove(&local_index);
+    }
+}
+
+struct ScopeFrame {
+    facts: ScopeFacts,
+    /// Locals written (`local.set` / `local.tee`) inside this structured block.
+    /// Invalidated in the parent scope when this frame is popped at `End`.
+    modified: HashSet<u32>,
+}
+
+/// Pre-scan a `loop` body (starting after `ops[loop_idx]`) up to its matching `End`
+/// and return all locals written by `local.set` or `local.tee`.
+fn collect_loop_modified_locals(
+    ops: &[(usize, usize, Operator<'_>)],
+    loop_idx: usize,
+) -> HashSet<u32> {
+    let mut modified = HashSet::new();
+    let mut depth: usize = 1;
+    let mut k = loop_idx + 1;
+    while k < ops.len() && depth > 0 {
+        match ops[k].2 {
+            Operator::Block { .. }
+            | Operator::Loop { .. }
+            | Operator::If { .. }
+            | Operator::TryTable { .. } => {
+                depth += 1;
+            }
+            Operator::End => {
+                depth -= 1;
+            }
+            Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
+                modified.insert(local_index);
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    modified
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WasmGcStats {
@@ -124,12 +185,11 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
 
     // Collect patches as (byte_start, byte_end, replacement_bytes)
     let mut patches: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-    // Per-basic-block known concrete struct type for locals: local_idx -> (type_idx, non_null)
-    let mut known_ref_type: HashMap<u32, (u32, bool)> = HashMap::new();
-    // Per-basic-block known funcref for locals: local_idx -> func_idx
-    let mut known_func_local: HashMap<u32, u32> = HashMap::new();
-    // Per-basic-block known closure struct field-0 funcref: local_idx -> (struct_type_idx, func_idx)
-    let mut known_closure_fn: HashMap<u32, (u32, u32)> = HashMap::new();
+    // Dominator scope stack for structured CFG type & non-null propagation
+    let mut scopes: Vec<ScopeFrame> = vec![ScopeFrame {
+        facts: ScopeFacts::default(),
+        modified: HashSet::new(),
+    }];
     // Track top-of-stack concrete struct type if immediately produced: (type_idx, non_null)
     let mut tos_type: Option<(u32, bool)> = None;
     // Track top-of-stack funcref if immediately produced
@@ -139,29 +199,84 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
     while i < ops.len() {
         let (s, e, ref op) = ops[i];
 
-        // Control-flow boundaries reset per-block facts
+        // Structured control-flow dominator scoping
         match op {
-            Operator::Block { .. }
-            | Operator::Loop { .. }
-            | Operator::If { .. }
-            | Operator::Else
-            | Operator::End
-            | Operator::TryTable { .. }
-            | Operator::Br { .. }
-            | Operator::BrIf { .. }
-            | Operator::BrTable { .. }
+            Operator::Block { .. } | Operator::If { .. } | Operator::TryTable { .. } => {
+                let inherited = scopes.last().unwrap().facts.clone();
+                scopes.push(ScopeFrame {
+                    facts: inherited,
+                    modified: HashSet::new(),
+                });
+                tos_type = None;
+                tos_func = None;
+                i += 1;
+                continue;
+            }
+            Operator::Loop { .. } => {
+                // Pre-scan the loop body for written locals; preserve all facts
+                // for loop-invariant locals across the loop body.
+                let loop_modified = collect_loop_modified_locals(&ops, i);
+                let mut inherited = scopes.last().unwrap().facts.clone();
+                for &loc in &loop_modified {
+                    inherited.invalidate_local(loc);
+                }
+                scopes.push(ScopeFrame {
+                    facts: inherited,
+                    modified: loop_modified,
+                });
+                tos_type = None;
+                tos_func = None;
+                i += 1;
+                continue;
+            }
+            Operator::Else => {
+                // `then` does not dominate `else`; restore parent facts while
+                // keeping `modified` from `then` so both branches invalidate parent at `End`.
+                if scopes.len() >= 2 {
+                    let parent_facts = scopes[scopes.len() - 2].facts.clone();
+                    scopes.last_mut().unwrap().facts = parent_facts;
+                } else {
+                    scopes.last_mut().unwrap().facts.clear();
+                }
+                tos_type = None;
+                tos_func = None;
+                i += 1;
+                continue;
+            }
+            Operator::End => {
+                if scopes.len() > 1 {
+                    let popped = scopes.pop().unwrap();
+                    let parent = scopes.last_mut().unwrap();
+                    for loc in popped.modified {
+                        parent.facts.invalidate_local(loc);
+                        parent.modified.insert(loc);
+                    }
+                } else {
+                    scopes.last_mut().unwrap().facts.clear();
+                }
+                tos_type = None;
+                tos_func = None;
+                i += 1;
+                continue;
+            }
+            Operator::BrIf { .. }
             | Operator::BrOnNull { .. }
             | Operator::BrOnNonNull { .. }
             | Operator::BrOnCast { .. }
-            | Operator::BrOnCastFail { .. }
+            | Operator::BrOnCastFail { .. } => {
+                tos_type = None;
+                tos_func = None;
+                i += 1;
+                continue;
+            }
+            Operator::Br { .. }
+            | Operator::BrTable { .. }
             | Operator::Return
             | Operator::ReturnCall { .. }
             | Operator::ReturnCallRef { .. }
             | Operator::Throw { .. }
             | Operator::Unreachable => {
-                known_ref_type.clear();
-                known_func_local.clear();
-                known_closure_fn.clear();
+                scopes.last_mut().unwrap().facts.clear();
                 tos_type = None;
                 tos_func = None;
                 i += 1;
@@ -208,9 +323,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                         let mut rep = vec![0x12]; // return_call
                         encode_uleb128(*function_index, &mut rep);
                         patches.push((s, ops[i + 1].1, rep));
-                        known_ref_type.clear();
-                        known_func_local.clear();
-                        known_closure_fn.clear();
+                        scopes.last_mut().unwrap().facts.clear();
                         tos_type = None;
                         tos_func = None;
                         i += 2;
@@ -258,9 +371,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                         encode_uleb128(*function_index, &mut rep);
                         patches.push((s, ops[i + 8].1, rep));
                         if is_ret_call_ref {
-                            known_ref_type.clear();
-                            known_func_local.clear();
-                            known_closure_fn.clear();
+                            scopes.last_mut().unwrap().facts.clear();
                         }
                         tos_type = None;
                         tos_func = None;
@@ -276,18 +387,22 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                 if let Operator::StructNew { struct_type_index: c_ty } = ops[i + 2].2 {
                     match ops[i + 3].2 {
                         Operator::LocalSet { local_index } => {
-                            known_ref_type.insert(local_index, (c_ty, true));
-                            known_closure_fn.insert(local_index, (c_ty, *function_index));
-                            known_func_local.remove(&local_index);
+                            let cur = scopes.last_mut().unwrap();
+                            cur.modified.insert(local_index);
+                            cur.facts.ref_type.insert(local_index, (c_ty, true));
+                            cur.facts.closure_fn.insert(local_index, (c_ty, *function_index));
+                            cur.facts.func_local.remove(&local_index);
                             tos_type = None;
                             tos_func = None;
                             i += 4;
                             continue;
                         }
                         Operator::LocalTee { local_index } => {
-                            known_ref_type.insert(local_index, (c_ty, true));
-                            known_closure_fn.insert(local_index, (c_ty, *function_index));
-                            known_func_local.remove(&local_index);
+                            let cur = scopes.last_mut().unwrap();
+                            cur.modified.insert(local_index);
+                            cur.facts.ref_type.insert(local_index, (c_ty, true));
+                            cur.facts.closure_fn.insert(local_index, (c_ty, *function_index));
+                            cur.facts.func_local.remove(&local_index);
                             tos_type = Some((c_ty, true));
                             tos_func = None;
                             i += 4;
@@ -307,7 +422,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
         // Pattern 9b & 10: LocalGet-anchored patterns
         if let Operator::LocalGet { local_index } = op {
             // Pattern 8b: local.get $x; (return_)call_ref $T -> (return_)call $f
-            if let Some(&fidx) = known_func_local.get(local_index) {
+            if let Some(&fidx) = scopes.last().unwrap().facts.func_local.get(local_index) {
                 if i + 1 < ops.len() {
                     match ops[i + 1].2 {
                         Operator::CallRef { .. } => {
@@ -323,9 +438,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                             let mut rep = vec![0x12];
                             encode_uleb128(fidx, &mut rep);
                             patches.push((s, ops[i + 1].1, rep));
-                            known_ref_type.clear();
-                            known_func_local.clear();
-                            known_closure_fn.clear();
+                            scopes.last_mut().unwrap().facts.clear();
                             tos_type = None;
                             tos_func = None;
                             i += 2;
@@ -337,7 +450,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
             }
 
             // Pattern 9b: local.get $c; struct.get $C 0; (return_)call_ref $T -> (return_)call $f
-            if let Some(&(c_ty, fidx)) = known_closure_fn.get(local_index) {
+            if let Some(&(c_ty, fidx)) = scopes.last().unwrap().facts.closure_fn.get(local_index) {
                 if i + 2 < ops.len() {
                     if let Operator::StructGet { struct_type_index, field_index: 0 } = ops[i + 1].2 {
                         if struct_type_index == c_ty {
@@ -355,9 +468,7 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
                                     let mut rep = vec![0x12];
                                     encode_uleb128(fidx, &mut rep);
                                     patches.push((s, ops[i + 2].1, rep));
-                                    known_ref_type.clear();
-                                    known_func_local.clear();
-                                    known_closure_fn.clear();
+                                    scopes.last_mut().unwrap().facts.clear();
                                     tos_type = None;
                                     tos_func = None;
                                     i += 3;
@@ -518,36 +629,41 @@ pub fn optimize_wasmgc_body(body: &[u8]) -> Result<(Vec<u8>, WasmGcStats), Strin
         // Track local.set / local.tee of a known concrete struct type or funcref
         match op {
             Operator::LocalSet { local_index } => {
+                let cur = scopes.last_mut().unwrap();
+                cur.modified.insert(*local_index);
                 if let Some(t) = tos_type {
-                    known_ref_type.insert(*local_index, t);
+                    cur.facts.ref_type.insert(*local_index, t);
                 } else {
-                    known_ref_type.remove(local_index);
+                    cur.facts.ref_type.remove(local_index);
                 }
                 if let Some(f) = tos_func {
-                    known_func_local.insert(*local_index, f);
+                    cur.facts.func_local.insert(*local_index, f);
                 } else {
-                    known_func_local.remove(local_index);
+                    cur.facts.func_local.remove(local_index);
                 }
-                known_closure_fn.remove(local_index);
+                cur.facts.closure_fn.remove(local_index);
                 tos_type = None;
                 tos_func = None;
             }
             Operator::LocalTee { local_index } => {
+                let cur = scopes.last_mut().unwrap();
+                cur.modified.insert(*local_index);
                 if let Some(t) = tos_type {
-                    known_ref_type.insert(*local_index, t);
+                    cur.facts.ref_type.insert(*local_index, t);
                 } else {
-                    known_ref_type.remove(local_index);
+                    cur.facts.ref_type.remove(local_index);
                 }
                 if let Some(f) = tos_func {
-                    known_func_local.insert(*local_index, f);
+                    cur.facts.func_local.insert(*local_index, f);
                 } else {
-                    known_func_local.remove(local_index);
+                    cur.facts.func_local.remove(local_index);
                 }
-                known_closure_fn.remove(local_index);
+                cur.facts.closure_fn.remove(local_index);
             }
             Operator::LocalGet { local_index } => {
-                tos_type = known_ref_type.get(local_index).copied();
-                tos_func = known_func_local.get(local_index).copied();
+                let cur = scopes.last().unwrap();
+                tos_type = cur.facts.ref_type.get(local_index).copied();
+                tos_func = cur.facts.func_local.get(local_index).copied();
             }
             _ => {
                 tos_type = None;
@@ -736,5 +852,140 @@ mod tests {
         assert!(opt_f0.windows(2).any(|w| w == [0xfb, 0x18]));
         let opt_mod = build_gc_module(&[t_s, t_f], &[1], &[opt_f0]);
         validate_gc(&opt_mod);
+    }
+
+    #[test]
+    fn loop_invariant_ref_cast_and_ref_test_eliminated_and_validates() {
+        // type 0: (struct (field i32)) -- $Vec
+        let t_vec = vec![0x5f, 0x01, 0x7f, 0x00];
+        // type 1: (func (param i32) (result i32))
+        let t_f = vec![0x60, 0x01, 0x7f, 0x01, 0x7f];
+        // func 0:
+        //   local 0: i32 (param counter)
+        //   local 1: (ref null 0) (loop-invariant $Vec)
+        //   local 2: i32 (accumulator)
+        let f0 = vec![
+            0x02, // 2 local decl groups
+            0x01, 0x63, 0x00, // 1 local of (ref null 0)
+            0x01, 0x7f, // 1 local of i32
+            0x41, 0x2a, // i32.const 42
+            0xfb, 0x00, 0x00, // struct.new 0
+            0x21, 0x01, // local.set 1
+            0x03, 0x40, // loop (empty)
+            0x20, 0x01, // local.get 1
+            0xfb, 0x16, 0x00, // ref.cast (ref 0)  <-- redundant!
+            0xfb, 0x02, 0x00, 0x00, // struct.get 0 0
+            0x20, 0x01, // local.get 1
+            0xfb, 0x14, 0x00, // ref.test (ref 0)  <-- redundant!
+            0x6a, // i32.add
+            0x20, 0x02, // local.get 2
+            0x6a, // i32.add
+            0x21, 0x02, // local.set 2
+            0x20, 0x00, // local.get 0
+            0x41, 0x01, // i32.const 1
+            0x6b, // i32.sub
+            0x22, 0x00, // local.tee 0
+            0x0d, 0x00, // br_if 0
+            0x0b, // end loop
+            0x20, 0x02, // local.get 2
+            0x0b, // end func
+        ];
+
+        let orig = build_gc_module(&[t_vec.clone(), t_f.clone()], &[1], &[f0.clone()]);
+        validate_gc(&orig);
+
+        let (opt_f0, stats) = optimize_wasmgc_body(&f0).unwrap();
+        assert_eq!(
+            stats.rewrites, 2,
+            "expected loop-invariant ref.cast and ref.test to be eliminated"
+        );
+        assert!(!opt_f0.windows(2).any(|w| w == [0xfb, 0x16]));
+        assert!(!opt_f0.windows(2).any(|w| w == [0xfb, 0x14]));
+
+        let opt_mod = build_gc_module(&[t_vec, t_f], &[1], &[opt_f0]);
+        validate_gc(&opt_mod);
+    }
+
+    #[test]
+    fn loop_modified_local_does_not_keep_pre_loop_type() {
+        // type 0: (struct (field i32))
+        let t_vec = vec![0x5f, 0x01, 0x7f, 0x00];
+        // type 1: (func (param i32 (ref null 0)) (result i32))
+        let t_f = vec![0x60, 0x02, 0x7f, 0x63, 0x00, 0x01, 0x7f];
+        // func 0:
+        //   local 0: i32 (counter)
+        //   local 1: (ref null 0) (nullable param)
+        //   local 2: (ref null 0) (modified inside loop!)
+        let f0 = vec![
+            0x01, 0x01, 0x63, 0x00, // 1 local of (ref null 0)
+            0x41, 0x01, // i32.const 1
+            0xfb, 0x00, 0x00, // struct.new 0
+            0x21, 0x02, // local.set 2
+            0x03, 0x40, // loop (empty)
+            0x20, 0x02, // local.get 2
+            0xfb, 0x16, 0x00, // ref.cast (ref 0)  <-- MUST NOT be eliminated
+            0xfb, 0x02, 0x00, 0x00, // struct.get 0 0
+            0x1a, // drop
+            0x20, 0x01, // local.get 1 (possibly null)
+            0x21, 0x02, // local.set 2 (modifies local 2 in loop!)
+            0x20, 0x00, // local.get 0
+            0x41, 0x01, // i32.const 1
+            0x6b, // i32.sub
+            0x22, 0x00, // local.tee 0
+            0x0d, 0x00, // br_if 0
+            0x0b, // end loop
+            0x41, 0x00, // i32.const 0
+            0x0b, // end func
+        ];
+
+        let orig = build_gc_module(&[t_vec, t_f], &[1], &[f0.clone()]);
+        validate_gc(&orig);
+
+        let (_opt_f0, stats) = optimize_wasmgc_body(&f0).unwrap();
+        assert_eq!(
+            stats.rewrites, 0,
+            "loop-modified local must not retain pre-loop type fact"
+        );
+    }
+
+    #[test]
+    fn if_else_scope_isolation() {
+        // type 0: (struct (field i32))
+        let t_vec = vec![0x5f, 0x01, 0x7f, 0x00];
+        // type 1: (func (param i32 (ref null 0)) (result i32))
+        let t_f = vec![0x60, 0x02, 0x7f, 0x63, 0x00, 0x01, 0x7f];
+        // func 0:
+        //   if (local 0):
+        //     local.set 1 (struct.new 0 (i32.const 1))
+        //   else:
+        //     drop (ref.cast (ref 0) (local.get 1))   ;; must NOT be eliminated
+        //   end
+        //   struct.get 0 0 (ref.cast (ref 0) (local.get 1)) ;; must NOT be eliminated
+        let f0 = vec![
+            0x00, // 0 extra locals
+            0x20, 0x00, // local.get 0
+            0x04, 0x40, // if (empty)
+            0x41, 0x01, // i32.const 1
+            0xfb, 0x00, 0x00, // struct.new 0
+            0x21, 0x01, // local.set 1
+            0x05, // else
+            0x20, 0x01, // local.get 1
+            0xfb, 0x16, 0x00, // ref.cast (ref 0)
+            0x1a, // drop
+            0x0b, // end if
+            0x20, 0x01, // local.get 1
+            0xfb, 0x16, 0x00, // ref.cast (ref 0)
+            0xfb, 0x02, 0x00, 0x00, // struct.get 0 0
+            0x0b, // end func
+        ];
+
+        let orig = build_gc_module(&[t_vec, t_f], &[1], &[f0.clone()]);
+        validate_gc(&orig);
+
+        let (_opt_f0, stats) = optimize_wasmgc_body(&f0).unwrap();
+        assert_eq!(
+            stats.rewrites, 0,
+            "type fact in then-branch must not leak into else-branch or after end"
+        );
     }
 }

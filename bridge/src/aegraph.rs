@@ -1012,6 +1012,7 @@ pub struct AegraphGcStats {
     pub array_get_forwarded: usize,
     pub i31_roundtrips: usize,
     pub ref_casts_eliminated: usize,
+    pub structs_scalar_replaced: usize,
 }
 
 fn encode_u32_leb(mut val: u32, out: &mut Vec<u8>) {
@@ -1060,10 +1061,630 @@ struct CtrlFrame {
     mutated_arrays: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldSource {
+    Local(u32),
+    ConstBytes(usize, usize),
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EscapeSymVal {
+    alloc: Option<usize>,
+    source: FieldSource,
+    push_op: usize,
+}
+
+#[derive(Clone, Debug)]
+struct StructGetUse {
+    op_idx: usize,
+    field_idx: u32,
+    ref_push_op: usize,
+}
+
+#[derive(Clone, Debug)]
+struct DropUse {
+    op_idx: usize,
+    ref_push_op: usize,
+}
+
+#[derive(Clone, Debug)]
+struct StructAllocInfo {
+    alloc_op: usize,
+    type_idx: u32,
+    arity: usize,
+    /// True if the `arity` instructions immediately preceding `alloc_op` are pure
+    /// value-pushing instructions (`LocalGet`, `I32Const`, `I64Const`).
+    pure_preceding_fields: bool,
+    field_sources: Vec<FieldSource>,
+    escaped: bool,
+    contained_allocs: Vec<usize>,
+    struct_gets: Vec<StructGetUse>,
+    drops: Vec<DropUse>,
+    /// If `alloc_op + 1` is `local.set $L` consuming this allocation.
+    bound_local_set: Option<(usize, u32)>,
+    /// True if any non-escaping use other than `struct.get`/`drop`/`bound_local_set`
+    /// (e.g. `ref.cast`, `ref.test`, `local.tee`, another `local.set`, or outer `struct.new`)
+    /// references this allocation.
+    has_other_use: bool,
+}
+
+struct EscapeCtrlFrame {
+    kind: CtrlKind,
+    entry_locals: HashMap<u32, EscapeSymVal>,
+    modified_locals: HashSet<u32>,
+}
+
+/// Intra-procedural escape analysis and scalar replacement of short-lived
+/// non-escaping `struct.new $T` allocations.
+///
+/// An allocation is marked **non-escaping** only if all of its uses are
+/// `struct.get`, `ref.cast`, `ref.test`, `local.set`/`local.tee` (transitively),
+/// or `drop` — and NEVER `return`, function-end return, `call`, `call_indirect`,
+/// `call_ref`, `return_call`, `return_call_ref`, `array.set`, `struct.set`,
+/// `global.set`, `ref.eq`, branch values, unknown instructions, or a field of
+/// an escaping `struct.new`.
+fn scalar_replace_non_escaping_structs(
+    body: &[u8],
+    gc_types: &GcTypeInfo,
+) -> Result<(Vec<u8>, usize), String> {
+    use wasmparser::{BinaryReader, FunctionBody, Operator};
+
+    let fb = FunctionBody::new(BinaryReader::new(body, 0));
+    let mut r = fb.get_operators_reader().map_err(|e| e.to_string())?;
+    let code_start = r.original_position();
+
+    let mut ops: Vec<(usize, usize, Operator<'_>)> = Vec::new();
+    while !r.eof() {
+        let s = r.original_position();
+        let op = r.read().map_err(|e| e.to_string())?;
+        let e = r.original_position();
+        ops.push((s, e, op));
+    }
+
+    let mut allocs: Vec<StructAllocInfo> = Vec::new();
+    let mut stack: Vec<EscapeSymVal> = Vec::new();
+    let mut locals: HashMap<u32, EscapeSymVal> = HashMap::new();
+    let mut local_may_hold_alloc: HashMap<u32, HashSet<usize>> = HashMap::new();
+    let mut local_writes: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut loop_modified_locals: HashSet<u32> = HashSet::new();
+    let mut ctrl_stack: Vec<EscapeCtrlFrame> = Vec::new();
+
+    let mark_stack_escaped = |stack: &[EscapeSymVal], allocs: &mut [StructAllocInfo]| {
+        for v in stack {
+            if let Some(aid) = v.alloc {
+                allocs[aid].escaped = true;
+            }
+        }
+    };
+
+    for i in 0..ops.len() {
+        let (s, e, ref op) = ops[i];
+        match op {
+            Operator::Block { .. } => {
+                ctrl_stack.push(EscapeCtrlFrame {
+                    kind: CtrlKind::Block,
+                    entry_locals: locals.clone(),
+                    modified_locals: HashSet::new(),
+                });
+            }
+            Operator::Loop { .. } => {
+                ctrl_stack.push(EscapeCtrlFrame {
+                    kind: CtrlKind::Loop,
+                    entry_locals: locals.clone(),
+                    modified_locals: HashSet::new(),
+                });
+                locals.clear();
+            }
+            Operator::If { .. } => {
+                if let Some(cond) = stack.pop() {
+                    if let Some(aid) = cond.alloc {
+                        allocs[aid].escaped = true;
+                    }
+                }
+                ctrl_stack.push(EscapeCtrlFrame {
+                    kind: CtrlKind::If,
+                    entry_locals: locals.clone(),
+                    modified_locals: HashSet::new(),
+                });
+            }
+            Operator::Else => {
+                if let Some(frame) = ctrl_stack.last() {
+                    locals = frame.entry_locals.clone();
+                }
+            }
+            Operator::End => {
+                if let Some(frame) = ctrl_stack.pop() {
+                    locals = frame.entry_locals;
+                    for loc in &frame.modified_locals {
+                        locals.remove(loc);
+                        if frame.kind == CtrlKind::Loop {
+                            loop_modified_locals.insert(*loc);
+                        }
+                    }
+                    if let Some(parent) = ctrl_stack.last_mut() {
+                        parent.modified_locals.extend(frame.modified_locals);
+                    }
+                } else {
+                    // Function-end implicit return: any allocation left on stack escapes.
+                    mark_stack_escaped(&stack, &mut allocs);
+                }
+            }
+            Operator::Return
+            | Operator::Br { .. }
+            | Operator::BrIf { .. }
+            | Operator::BrTable { .. }
+            | Operator::Throw { .. }
+            | Operator::Unreachable => {
+                mark_stack_escaped(&stack, &mut allocs);
+                stack.clear();
+            }
+            Operator::Call { .. }
+            | Operator::CallIndirect { .. }
+            | Operator::CallRef { .. }
+            | Operator::ReturnCall { .. }
+            | Operator::ReturnCallRef { .. } => {
+                mark_stack_escaped(&stack, &mut allocs);
+                stack.clear();
+            }
+            Operator::I32Const { .. } | Operator::I64Const { .. } => {
+                stack.push(EscapeSymVal {
+                    alloc: None,
+                    source: FieldSource::ConstBytes(s, e),
+                    push_op: i,
+                });
+            }
+            Operator::LocalGet { local_index } => {
+                if let Some(&val) = locals.get(local_index) {
+                    stack.push(EscapeSymVal {
+                        alloc: val.alloc,
+                        source: FieldSource::Local(*local_index),
+                        push_op: i,
+                    });
+                } else {
+                    // Unknown local value (e.g. merged across control flow): conservatively
+                    // mark any allocation ever stored in this local as escaped.
+                    if let Some(aids) = local_may_hold_alloc.get(local_index) {
+                        for &aid in aids {
+                            allocs[aid].escaped = true;
+                        }
+                    }
+                    stack.push(EscapeSymVal {
+                        alloc: None,
+                        source: FieldSource::Local(*local_index),
+                        push_op: i,
+                    });
+                }
+            }
+            Operator::LocalSet { local_index } => {
+                local_writes.entry(*local_index).or_default().push(i);
+                if let Some(frame) = ctrl_stack.last_mut() {
+                    frame.modified_locals.insert(*local_index);
+                }
+                if let Some(val) = stack.pop() {
+                    if let Some(aid) = val.alloc {
+                        local_may_hold_alloc
+                            .entry(*local_index)
+                            .or_default()
+                            .insert(aid);
+                        if allocs[aid].alloc_op + 1 == i && allocs[aid].bound_local_set.is_none() {
+                            allocs[aid].bound_local_set = Some((i, *local_index));
+                        } else {
+                            allocs[aid].has_other_use = true;
+                        }
+                    }
+                    locals.insert(*local_index, val);
+                } else {
+                    locals.remove(local_index);
+                }
+            }
+            Operator::LocalTee { local_index } => {
+                local_writes.entry(*local_index).or_default().push(i);
+                if let Some(frame) = ctrl_stack.last_mut() {
+                    frame.modified_locals.insert(*local_index);
+                }
+                if let Some(&val) = stack.last() {
+                    if let Some(aid) = val.alloc {
+                        local_may_hold_alloc
+                            .entry(*local_index)
+                            .or_default()
+                            .insert(aid);
+                        allocs[aid].has_other_use = true;
+                    }
+                    locals.insert(*local_index, val);
+                } else {
+                    locals.remove(local_index);
+                }
+            }
+            Operator::Drop => {
+                if let Some(val) = stack.pop() {
+                    if let Some(aid) = val.alloc {
+                        allocs[aid].drops.push(DropUse {
+                            op_idx: i,
+                            ref_push_op: val.push_op,
+                        });
+                    }
+                }
+            }
+            Operator::GlobalSet { .. } => {
+                if let Some(val) = stack.pop() {
+                    if let Some(aid) = val.alloc {
+                        allocs[aid].escaped = true;
+                    }
+                }
+            }
+            Operator::ArraySet { .. } => {
+                // Pops val, idx, arr
+                let val = stack.pop();
+                let _idx = stack.pop();
+                let _arr = stack.pop();
+                if let Some(v) = val {
+                    if let Some(aid) = v.alloc {
+                        allocs[aid].escaped = true;
+                    }
+                }
+            }
+            Operator::StructSet { .. } => {
+                // Pops val, obj: both val (stored into heap) and obj (mutated) escape.
+                let val = stack.pop();
+                let obj = stack.pop();
+                if let Some(v) = val {
+                    if let Some(aid) = v.alloc {
+                        allocs[aid].escaped = true;
+                    }
+                }
+                if let Some(o) = obj {
+                    if let Some(aid) = o.alloc {
+                        allocs[aid].escaped = true;
+                    }
+                }
+            }
+            Operator::RefEq => {
+                let b = stack.pop();
+                let a = stack.pop();
+                if let Some(v) = a {
+                    if let Some(aid) = v.alloc {
+                        allocs[aid].escaped = true;
+                    }
+                }
+                if let Some(v) = b {
+                    if let Some(aid) = v.alloc {
+                        allocs[aid].escaped = true;
+                    }
+                }
+                stack.push(EscapeSymVal {
+                    alloc: None,
+                    source: FieldSource::Other,
+                    push_op: i,
+                });
+            }
+            Operator::RefCastNonNull { .. } | Operator::RefCastNullable { .. } => {
+                if let Some(val) = stack.pop() {
+                    if let Some(aid) = val.alloc {
+                        allocs[aid].has_other_use = true;
+                    }
+                    stack.push(EscapeSymVal {
+                        alloc: val.alloc,
+                        source: FieldSource::Other,
+                        push_op: i,
+                    });
+                } else {
+                    stack.push(EscapeSymVal {
+                        alloc: None,
+                        source: FieldSource::Other,
+                        push_op: i,
+                    });
+                }
+            }
+            Operator::RefTestNonNull { .. } | Operator::RefTestNullable { .. } => {
+                if let Some(val) = stack.pop() {
+                    if let Some(aid) = val.alloc {
+                        allocs[aid].has_other_use = true;
+                    }
+                }
+                stack.push(EscapeSymVal {
+                    alloc: None,
+                    source: FieldSource::Other,
+                    push_op: i,
+                });
+            }
+            Operator::StructNew { struct_type_index } => {
+                let Some(&arity) = gc_types.struct_arity.get(struct_type_index) else {
+                    mark_stack_escaped(&stack, &mut allocs);
+                    stack.clear();
+                    continue;
+                };
+                if stack.len() < arity {
+                    mark_stack_escaped(&stack, &mut allocs);
+                    stack.clear();
+                    continue;
+                }
+                let mut args = Vec::with_capacity(arity);
+                for _ in 0..arity {
+                    args.push(stack.pop().unwrap());
+                }
+                args.reverse();
+
+                let mut contained_allocs = Vec::new();
+                let mut field_sources = Vec::with_capacity(arity);
+                let mut pure_preceding_fields = i >= arity;
+                for (f_idx, arg) in args.iter().enumerate() {
+                    if let Some(child_aid) = arg.alloc {
+                        contained_allocs.push(child_aid);
+                        allocs[child_aid].has_other_use = true;
+                    }
+                    field_sources.push(arg.source);
+                    if pure_preceding_fields {
+                        let expected_op = i - arity + f_idx;
+                        if arg.push_op != expected_op
+                            || !matches!(
+                                ops[expected_op].2,
+                                Operator::LocalGet { .. }
+                                    | Operator::I32Const { .. }
+                                    | Operator::I64Const { .. }
+                            )
+                        {
+                            pure_preceding_fields = false;
+                        }
+                    }
+                }
+
+                let aid = allocs.len();
+                allocs.push(StructAllocInfo {
+                    alloc_op: i,
+                    type_idx: *struct_type_index,
+                    arity,
+                    pure_preceding_fields,
+                    field_sources,
+                    escaped: false,
+                    contained_allocs,
+                    struct_gets: Vec::new(),
+                    drops: Vec::new(),
+                    bound_local_set: None,
+                    has_other_use: false,
+                });
+                stack.push(EscapeSymVal {
+                    alloc: Some(aid),
+                    source: FieldSource::Other,
+                    push_op: i,
+                });
+            }
+            Operator::StructGet {
+                struct_type_index,
+                field_index,
+            } => {
+                if let Some(val) = stack.pop() {
+                    if let Some(aid) = val.alloc {
+                        if allocs[aid].type_idx == *struct_type_index {
+                            allocs[aid].struct_gets.push(StructGetUse {
+                                op_idx: i,
+                                field_idx: *field_index,
+                                ref_push_op: val.push_op,
+                            });
+                        } else {
+                            allocs[aid].has_other_use = true;
+                        }
+                    }
+                }
+                stack.push(EscapeSymVal {
+                    alloc: None,
+                    source: FieldSource::Other,
+                    push_op: i,
+                });
+            }
+            Operator::I32Add
+            | Operator::I64Add
+            | Operator::I32Sub
+            | Operator::I64Sub
+            | Operator::I32Mul
+            | Operator::I64Mul
+            | Operator::I32And
+            | Operator::I64And
+            | Operator::I32Or
+            | Operator::I64Or
+            | Operator::I32Xor
+            | Operator::I64Xor
+            | Operator::I32Shl
+            | Operator::I64Shl
+            | Operator::I32ShrS
+            | Operator::I64ShrS
+            | Operator::I32ShrU
+            | Operator::I64ShrU => {
+                let _ = stack.pop();
+                let _ = stack.pop();
+                stack.push(EscapeSymVal {
+                    alloc: None,
+                    source: FieldSource::Other,
+                    push_op: i,
+                });
+            }
+            Operator::RefI31 | Operator::I31GetS => {
+                let _ = stack.pop();
+                stack.push(EscapeSymVal {
+                    alloc: None,
+                    source: FieldSource::Other,
+                    push_op: i,
+                });
+            }
+            Operator::ArrayGet { .. } => {
+                let _ = stack.pop();
+                let _ = stack.pop();
+                stack.push(EscapeSymVal {
+                    alloc: None,
+                    source: FieldSource::Other,
+                    push_op: i,
+                });
+            }
+            _ => {
+                // Conservatively mark any allocation on the stack as escaped.
+                mark_stack_escaped(&stack, &mut allocs);
+                stack.clear();
+            }
+        }
+    }
+
+    // Transitive escape propagation: if an outer struct escapes, any inner
+    // allocation stored in its fields also escapes.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for idx in 0..allocs.len() {
+            if allocs[idx].escaped {
+                let children = allocs[idx].contained_allocs.clone();
+                for child in children {
+                    if !allocs[child].escaped {
+                        allocs[child].escaped = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Helper: check if `src_loc` is unmodified between `alloc_op` and `use_op`
+    // and not modified in any loop.
+    let local_unmodified = |src_loc: u32, alloc_op: usize, use_op: usize| -> bool {
+        if loop_modified_locals.contains(&src_loc) {
+            return false;
+        }
+        if let Some(writes) = local_writes.get(&src_loc) {
+            !writes.iter().any(|&w| w > alloc_op && w < use_op)
+        } else {
+            true
+        }
+    };
+
+    let encode_field = |src: FieldSource| -> Option<Vec<u8>> {
+        match src {
+            FieldSource::Local(loc) => Some(encode_local_get(loc)),
+            FieldSource::ConstBytes(cs, ce) => Some(body[cs..ce].to_vec()),
+            FieldSource::Other => None,
+        }
+    };
+
+    let mut patches: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut replaced_count = 0usize;
+
+    for alloc in &allocs {
+        if alloc.escaped || alloc.has_other_use {
+            continue;
+        }
+
+        // Case 1: Direct stack consumption `fields...; struct.new $T; struct.get $T f`
+        if alloc.bound_local_set.is_none()
+            && alloc.drops.is_empty()
+            && alloc.struct_gets.len() == 1
+            && alloc.pure_preceding_fields
+        {
+            let sg = &alloc.struct_gets[0];
+            if sg.op_idx == alloc.alloc_op + 1 && sg.ref_push_op == alloc.alloc_op {
+                let f = sg.field_idx as usize;
+                if let Some(&src) = alloc.field_sources.get(f) {
+                    if let Some(repl) = encode_field(src) {
+                        let start_byte = ops[alloc.alloc_op - alloc.arity].0;
+                        let end_byte = ops[sg.op_idx].1;
+                        patches.push((start_byte, end_byte, repl));
+                        replaced_count += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Case 2: Local-bound non-escaping struct `fields...; struct.new $T; local.set $s`
+        // where all uses are `local.get $s; struct.get $T f` or `local.get $s; drop`.
+        if let Some((set_op, _bound_loc)) = alloc.bound_local_set {
+            if alloc.struct_gets.is_empty() && alloc.drops.is_empty() {
+                continue;
+            }
+            let mut candidate_patches: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+            let mut all_replaceable = true;
+
+            for sg in &alloc.struct_gets {
+                if sg.ref_push_op + 1 != sg.op_idx
+                    || !matches!(ops[sg.ref_push_op].2, Operator::LocalGet { .. })
+                {
+                    all_replaceable = false;
+                    break;
+                }
+                let f = sg.field_idx as usize;
+                let Some(&src) = alloc.field_sources.get(f) else {
+                    all_replaceable = false;
+                    break;
+                };
+                if let FieldSource::Local(src_loc) = src {
+                    if !local_unmodified(src_loc, alloc.alloc_op, sg.op_idx) {
+                        all_replaceable = false;
+                        break;
+                    }
+                }
+                let Some(repl) = encode_field(src) else {
+                    all_replaceable = false;
+                    break;
+                };
+                candidate_patches.push((ops[sg.ref_push_op].0, ops[sg.op_idx].1, repl));
+            }
+
+            if !all_replaceable {
+                continue;
+            }
+
+            for dr in &alloc.drops {
+                if dr.ref_push_op + 1 != dr.op_idx
+                    || !matches!(ops[dr.ref_push_op].2, Operator::LocalGet { .. })
+                {
+                    all_replaceable = false;
+                    break;
+                }
+                candidate_patches.push((ops[dr.ref_push_op].0, ops[dr.op_idx].1, Vec::new()));
+            }
+
+            if !all_replaceable {
+                continue;
+            }
+
+            // DCE the `struct.new; local.set $s` (and pure preceding field pushes if present,
+            // otherwise emit `arity` drops for the field operands).
+            if alloc.pure_preceding_fields {
+                let start_byte = ops[alloc.alloc_op - alloc.arity].0;
+                let end_byte = ops[set_op].1;
+                candidate_patches.push((start_byte, end_byte, Vec::new()));
+            } else {
+                let start_byte = ops[alloc.alloc_op].0;
+                let end_byte = ops[set_op].1;
+                candidate_patches.push((start_byte, end_byte, vec![0x1A; alloc.arity]));
+            }
+
+            patches.extend(candidate_patches);
+            replaced_count += 1;
+        }
+    }
+
+    if patches.is_empty() {
+        return Ok((body.to_vec(), 0));
+    }
+
+    patches.sort_by_key(|(ps, _, _)| *ps);
+    let mut out = Vec::with_capacity(body.len());
+    out.extend_from_slice(&body[..code_start]);
+    let mut cursor = code_start;
+    for (ps, pe, repl) in patches {
+        if ps < cursor {
+            continue;
+        }
+        out.extend_from_slice(&body[cursor..ps]);
+        out.extend_from_slice(&repl);
+        cursor = pe;
+    }
+    out.extend_from_slice(&body[cursor..]);
+    Ok((out, replaced_count))
+}
+
 /// Run the flow-sensitive, dominator-scoped WasmGC `AEGraph` optimization pass
 /// on a single function body (including local declarations).
 ///
 /// Performs:
+/// - Dominator-scoped escape analysis & scalar replacement of short-lived structs
 /// - Dominator-scoped `ref.test $T` fact propagation into `If` `then` branches
 /// - Immutable `struct.get` CSE and `struct.new -> struct.get` forwarding
 /// - Alias-aware `array.get` forwarding with invalidation on `array.set` and calls
@@ -1073,6 +1694,11 @@ pub fn optimize_wasmgc_aegraph_body(
     gc_types: &GcTypeInfo,
 ) -> Result<(Vec<u8>, AegraphGcStats), String> {
     use wasmparser::{BinaryReader, FunctionBody, HeapType, Operator};
+
+    let orig_len = body.len();
+    let (sroa_body, structs_scalar_replaced) =
+        scalar_replace_non_escaping_structs(body, gc_types)?;
+    let body = sroa_body.as_slice();
 
     let fb = FunctionBody::new(BinaryReader::new(body, 0));
     let mut r = fb.get_operators_reader().map_err(|e| e.to_string())?;
@@ -1095,7 +1721,11 @@ pub fn optimize_wasmgc_aegraph_body(
     // Patches as (byte_start, byte_end, replacement_bytes).
     let mut patches: Vec<(usize, usize, Vec<u8>)> = Vec::new();
     let mut last_patched_end: usize = 0;
-    let mut stats = AegraphGcStats::default();
+    let mut stats = AegraphGcStats {
+        rewrites: structs_scalar_replaced,
+        structs_scalar_replaced,
+        ..AegraphGcStats::default()
+    };
 
     for i in 0..ops.len() {
         let (s, e, ref op) = ops[i];
@@ -1432,6 +2062,7 @@ pub fn optimize_wasmgc_aegraph_body(
     }
 
     if patches.is_empty() {
+        stats.bytes_saved = orig_len.saturating_sub(body.len());
         return Ok((body.to_vec(), stats));
     }
 
@@ -1447,7 +2078,7 @@ pub fn optimize_wasmgc_aegraph_body(
         cursor = pe;
     }
     out.extend_from_slice(&body[cursor..]);
-    stats.bytes_saved = body.len().saturating_sub(out.len());
+    stats.bytes_saved = orig_len.saturating_sub(out.len());
     Ok((out, stats))
 }
 
@@ -1861,5 +2492,229 @@ mod tests {
         assert_eq!(ae_stats.array_get_forwarded, 1);
         assert_eq!(ae_stats.i31_roundtrips, 1);
         assert_eq!(ae_stats.rewrites, 3);
+    }
+
+    #[test]
+    fn non_escaping_struct_scalar_replacement_and_dce() {
+        use wasm_encoder::{
+            CodeSection, CompositeInnerType, CompositeType, FieldType, FuncType, Function,
+            FunctionSection, HeapType, Instruction, Module, RefType, StorageType, StructType,
+            SubType, TypeSection, ValType,
+        };
+
+        // type 0: $Cons = (struct (field i32) (field i32))
+        // type 1: (func (param i32 i32) (result i32))
+        let mut types = TypeSection::new();
+        types.ty().subtype(&SubType {
+            is_final: true,
+            supertype_idx: None,
+            composite_type: CompositeType {
+                inner: CompositeInnerType::Struct(StructType {
+                    fields: Box::new([
+                        FieldType {
+                            element_type: StorageType::Val(ValType::I32),
+                            mutable: false,
+                        },
+                        FieldType {
+                            element_type: StorageType::Val(ValType::I32),
+                            mutable: false,
+                        },
+                    ]),
+                }),
+                shared: false,
+            },
+        });
+        types
+            .ty()
+            .func_type(&FuncType::new([ValType::I32, ValType::I32], [ValType::I32]));
+
+        let ref_cons_null = ValType::Ref(RefType {
+            nullable: true,
+            heap_type: HeapType::Concrete(0),
+        });
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(1); // func 0: direct stack struct.new $Cons -> struct.get $Cons 0
+        funcs.function(1); // func 1: local-bound struct.new $Cons -> local.set $s -> struct.get $Cons 0
+
+        // func 0: local.get 0; local.get 1; struct.new 0; struct.get 0 0; end
+        let mut f0 = Function::new([]);
+        f0.instruction(&Instruction::LocalGet(0));
+        f0.instruction(&Instruction::LocalGet(1));
+        f0.instruction(&Instruction::StructNew(0));
+        f0.instruction(&Instruction::StructGet {
+            struct_type_index: 0,
+            field_index: 0,
+        });
+        f0.instruction(&Instruction::End);
+
+        // func 1: (local $s (ref null 0))
+        //   local.get 0; local.get 1; struct.new 0; local.set 2;
+        //   local.get 2; struct.get 0 0;
+        //   local.get 2; struct.get 0 1;
+        //   i32.add; end
+        let mut f1 = Function::new([(1, ref_cons_null)]);
+        f1.instruction(&Instruction::LocalGet(0));
+        f1.instruction(&Instruction::LocalGet(1));
+        f1.instruction(&Instruction::StructNew(0));
+        f1.instruction(&Instruction::LocalSet(2));
+        f1.instruction(&Instruction::LocalGet(2));
+        f1.instruction(&Instruction::StructGet {
+            struct_type_index: 0,
+            field_index: 0,
+        });
+        f1.instruction(&Instruction::LocalGet(2));
+        f1.instruction(&Instruction::StructGet {
+            struct_type_index: 0,
+            field_index: 1,
+        });
+        f1.instruction(&Instruction::I32Add);
+        f1.instruction(&Instruction::End);
+
+        let mut code = CodeSection::new();
+        code.function(&f0);
+        code.function(&f1);
+
+        let mut m = Module::new();
+        m.section(&types);
+        m.section(&funcs);
+        m.section(&code);
+        let wasm_bytes = m.finish();
+
+        wasmparser::Validator::new()
+            .validate_all(&wasm_bytes)
+            .expect("input module must be valid WasmGC");
+
+        let (opt_bytes, mod_stats) =
+            crate::module::optimize_module(&wasm_bytes, &[]).expect("optimize_module failed");
+        wasmparser::Validator::new()
+            .validate_all(&opt_bytes)
+            .expect("optimized module must be valid WasmGC");
+        assert_eq!(mod_stats.functions_changed, 2);
+        assert!(opt_bytes.len() < wasm_bytes.len());
+
+        let info = crate::module::function_bodies(&wasm_bytes).unwrap();
+        let (opt0, stats0) =
+            optimize_wasmgc_aegraph_body(info.funcs[0].bytes, &info.gc_types).unwrap();
+        assert_eq!(stats0.structs_scalar_replaced, 1);
+        assert!(opt0.len() < info.funcs[0].bytes.len());
+
+        let (opt1, stats1) =
+            optimize_wasmgc_aegraph_body(info.funcs[1].bytes, &info.gc_types).unwrap();
+        assert_eq!(stats1.structs_scalar_replaced, 1);
+        assert!(opt1.len() < info.funcs[1].bytes.len());
+    }
+
+    #[test]
+    fn escaping_struct_not_eliminated() {
+        use wasm_encoder::{
+            CodeSection, CompositeInnerType, CompositeType, FieldType, FuncType, Function,
+            FunctionSection, HeapType, Instruction, Module, RefType, StorageType, StructType,
+            SubType, TypeSection, ValType,
+        };
+
+        // type 0: $Cons = (struct (field i32) (field i32))
+        // type 1: (func (param i32 i32) (result (ref 0)))  -- returns $Cons
+        // type 2: (func (param (ref 0)))                    -- sink taking $Cons
+        // type 3: (func (param i32 i32) (result i32))       -- passes $Cons to call / ref.eq
+        let mut types = TypeSection::new();
+        types.ty().subtype(&SubType {
+            is_final: true,
+            supertype_idx: None,
+            composite_type: CompositeType {
+                inner: CompositeInnerType::Struct(StructType {
+                    fields: Box::new([
+                        FieldType {
+                            element_type: StorageType::Val(ValType::I32),
+                            mutable: false,
+                        },
+                        FieldType {
+                            element_type: StorageType::Val(ValType::I32),
+                            mutable: false,
+                        },
+                    ]),
+                }),
+                shared: false,
+            },
+        });
+        let ref_cons = ValType::Ref(RefType {
+            nullable: false,
+            heap_type: HeapType::Concrete(0),
+        });
+        let ref_cons_null = ValType::Ref(RefType {
+            nullable: true,
+            heap_type: HeapType::Concrete(0),
+        });
+        types
+            .ty()
+            .func_type(&FuncType::new([ValType::I32, ValType::I32], [ref_cons]));
+        types.ty().func_type(&FuncType::new([ref_cons], []));
+        types
+            .ty()
+            .func_type(&FuncType::new([ValType::I32, ValType::I32], [ValType::I32]));
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(1); // func 0: escapes via return
+        funcs.function(2); // func 1: sink(ref 0)
+        funcs.function(3); // func 2: escapes via call
+        funcs.function(3); // func 3: escapes via ref.eq
+
+        // func 0: returns struct.new 0
+        let mut f0 = Function::new([]);
+        f0.instruction(&Instruction::LocalGet(0));
+        f0.instruction(&Instruction::LocalGet(1));
+        f0.instruction(&Instruction::StructNew(0));
+        f0.instruction(&Instruction::End);
+
+        // func 1: sink
+        let mut f1 = Function::new([]);
+        f1.instruction(&Instruction::End);
+
+        // func 2: passes struct.new 0 to call 1
+        let mut f2 = Function::new([]);
+        f2.instruction(&Instruction::LocalGet(0));
+        f2.instruction(&Instruction::LocalGet(1));
+        f2.instruction(&Instruction::StructNew(0));
+        f2.instruction(&Instruction::Call(1));
+        f2.instruction(&Instruction::LocalGet(0));
+        f2.instruction(&Instruction::End);
+
+        // func 3: compares struct.new 0 with ref.eq
+        let mut f3 = Function::new([(1, ref_cons_null)]);
+        f3.instruction(&Instruction::LocalGet(0));
+        f3.instruction(&Instruction::LocalGet(1));
+        f3.instruction(&Instruction::StructNew(0));
+        f3.instruction(&Instruction::LocalSet(2));
+        f3.instruction(&Instruction::LocalGet(2));
+        f3.instruction(&Instruction::LocalGet(2));
+        f3.instruction(&Instruction::RefEq);
+        f3.instruction(&Instruction::End);
+
+        let mut code = CodeSection::new();
+        code.function(&f0);
+        code.function(&f1);
+        code.function(&f2);
+        code.function(&f3);
+
+        let mut m = Module::new();
+        m.section(&types);
+        m.section(&funcs);
+        m.section(&code);
+        let wasm_bytes = m.finish();
+
+        wasmparser::Validator::new()
+            .validate_all(&wasm_bytes)
+            .expect("input module must be valid WasmGC");
+
+        let info = crate::module::function_bodies(&wasm_bytes).unwrap();
+        for &idx in &[0usize, 2, 3] {
+            let (opt, stats) =
+                optimize_wasmgc_aegraph_body(info.funcs[idx].bytes, &info.gc_types).unwrap();
+            assert_eq!(
+                stats.structs_scalar_replaced, 0,
+                "escaping struct in func {idx} must NOT be scalar-replaced"
+            );
+            assert_eq!(opt, info.funcs[idx].bytes);
+        }
     }
 }
